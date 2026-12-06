@@ -20,18 +20,12 @@ public static class TaskSchedulerHelper
             ? PackageHelper.AliasExePath
             : (Environment.ProcessPath ?? Path.Combine(AppConfig.AppDirectory, "AutoCamBrightness.exe"));
 
-    public static bool TaskExists(string name) => RunSchtasks($"/Query /TN \"{name}\"", out _) == 0;
+    internal static TaskQueryResult QueryTask(string name) => TaskQueryWorker.Query(name);
 
-    public static bool IsTaskPointingToCurrentExe(string name)
-    {
-        if (RunSchtasks($"/Query /TN \"{name}\" /XML", out string xml) != 0 || string.IsNullOrWhiteSpace(xml))
-        {
-            return false;
-        }
-        string expected = Esc(ExePath);
-        return xml.Contains($"<Command>{expected}</Command>", StringComparison.OrdinalIgnoreCase) ||
-               xml.Contains($"<Command>\"{expected}\"</Command>", StringComparison.OrdinalIgnoreCase);
-    }
+    private static string TaskArguments(string name) => name == MainTaskName ? "--auto" : "--periodic";
+
+    internal static bool PointsToCurrentExe(string name, TaskQueryResult status) =>
+        status.Matches(ExePath, TaskArguments(name));
 
     public static bool InstallMainTask(out string? error)
     {
@@ -60,7 +54,7 @@ public static class TaskSchedulerHelper
         error = null;
         if (!cfg.PeriodicEnabled)
         {
-            return !TaskExists(PeriodicTaskName) || DeleteTask(PeriodicTaskName, out error);
+            return DeleteTask(PeriodicTaskName, out error);
         }
 
         string start = DateTime.Now.AddMinutes(1).ToString("yyyy-MM-dd'T'HH:mm:ss");
@@ -79,9 +73,14 @@ public static class TaskSchedulerHelper
 
     public static bool DeleteTask(string name, out string? error)
     {
+        var before = QueryTask(name);
+        if (before.Presence == TaskPresence.Missing) { error = null; return true; }
+        if (!before.Exists) { error = before.Error ?? "Task status unknown."; return false; }
         int code = RunSchtasks($"/Delete /TN \"{name}\" /F", out string output);
-        error = code == 0 ? null : output.Trim();
-        return code == 0;
+        if (code != 0) { error = output.Trim(); return false; }
+        var after = QueryTask(name);
+        error = after.Presence == TaskPresence.Missing ? null : after.Error ?? "Task removal not verified.";
+        return error is null;
     }
 
     public static bool CreateHotkeyShortcut(string hotkey, out string? shortcutPath, out string? error)
@@ -131,13 +130,23 @@ public static class TaskSchedulerHelper
 
     private static bool CreateTask(string name, string xml, out string? error)
     {
+        var before = QueryTask(name);
+        if (before.Presence == TaskPresence.Unknown)
+        {
+            error = before.Error ?? "Task status unknown.";
+            return false;
+        }
         string tmp = Path.Combine(Path.GetTempPath(), $"{name}-{Guid.NewGuid():N}.xml");
         try
         {
             File.WriteAllText(tmp, xml, Encoding.Unicode);
             int code = RunSchtasks($"/Create /TN \"{name}\" /XML \"{tmp}\" /F", out string output);
-            error = code == 0 ? null : output.Trim();
-            return code == 0;
+            if (code != 0) { error = output.Trim(); return false; }
+            var after = QueryTask(name);
+            if (after.Presence == TaskPresence.Enabled && PointsToCurrentExe(name, after))
+            { error = null; return true; }
+            error = after.Error ?? "Task registration not verified.";
+            return false;
         }
         catch (Exception ex)
         {

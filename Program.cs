@@ -69,6 +69,8 @@ internal static class Program
             return CameraWorker.Run();
         if (args.Length == 1 && args[0] == BrightnessWorker.Argument)
             return BrightnessWorker.Run();
+        if (args.Length == 1 && args[0] == TaskQueryWorker.Argument)
+            return TaskQueryWorker.Run();
 
         string? languageOverride = null;
         for (int i = 0; i < args.Length - 1; i++)
@@ -92,6 +94,18 @@ internal static class Program
 
         bool Has(string flag) => args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
 
+        if (Has("--task-status"))
+        {
+            AttachParentConsoleIfNeeded();
+            bool known = true;
+            foreach (string name in new[] { TaskSchedulerHelper.MainTaskName, TaskSchedulerHelper.PeriodicTaskName })
+            {
+                var status = TaskSchedulerHelper.QueryTask(name);
+                known &= status.Presence != TaskPresence.Unknown;
+                Console.WriteLine($"{name}: {status.Presence}; {status.Error}");
+            }
+            return known ? 0 : 1;
+        }
         if (Has("--power-status"))
         {
             AttachParentConsoleIfNeeded();
@@ -437,8 +451,9 @@ internal static class Program
             ? I18n.T($"Startup/wake task registered: {TaskSchedulerHelper.MainTaskName}", $"Açılış/uyanış görevi tanımlandı: {TaskSchedulerHelper.MainTaskName}")
             : I18n.T($"Failed to register startup/wake task: {err}", $"Açılış/uyanış görevi tanımlanamadı: {err}"));
 
+        if (!ok) return 1;
         bool ok2 = TaskSchedulerHelper.ApplyPeriodicTask(config, out string? err2);
-        if (config.PeriodicEnabled)
+        if (config.PeriodicEnabled || !ok2)
         {
             Console.WriteLine(ok2
                 ? I18n.T($"Periodic task registered: every {config.PeriodicIntervalMinutes} min", $"Periyodik görev tanımlandı: her {config.PeriodicIntervalMinutes} dakikada bir")
@@ -450,14 +465,18 @@ internal static class Program
 
     private static int UninstallTasks()
     {
+        bool ok = true;
         foreach (string name in new[] { TaskSchedulerHelper.MainTaskName, TaskSchedulerHelper.PeriodicTaskName })
         {
-            if (TaskSchedulerHelper.TaskExists(name) && TaskSchedulerHelper.DeleteTask(name, out _))
+            if (TaskSchedulerHelper.DeleteTask(name, out string? error))
+                Console.WriteLine(I18n.T($"Task absent: {name}", $"Görev mevcut değil: {name}"));
+            else
             {
-                Console.WriteLine(I18n.T($"Removed task: {name}", $"Görev kaldırıldı: {name}"));
+                ok = false;
+                Console.WriteLine(I18n.T($"Task removal failed: {name}: {error}", $"Görev kaldırılamadı: {name}: {error}"));
             }
         }
-        return 0;
+        return ok ? 0 : 1;
     }
 
     private static void AttachParentConsoleIfNeeded()

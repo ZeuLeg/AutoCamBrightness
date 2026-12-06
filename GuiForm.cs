@@ -1145,7 +1145,7 @@ internal sealed class GuiForm : Form
             _chkQuickPeriodic.Checked = _config.PeriodicEnabled;
             _numQuickMinutes.Value = Math.Clamp(_config.PeriodicIntervalMinutes, 1, 240);
             _numQuickMinutes.Enabled = _config.PeriodicEnabled;
-            _chkQuickStartupWake.Checked = TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.MainTaskName);
+            // Scheduler state is refreshed separately.
             _chkPeriodicPauseBattery.Checked = _config.PeriodicPauseOnBattery;
             _numIdleSkip.Value = Math.Clamp(_config.PeriodicSkipWhenIdleMinutes, 0, 240);
             _chkRespectOverride.Checked = _config.RespectManualOverride;
@@ -1427,7 +1427,7 @@ internal sealed class GuiForm : Form
         string status = I18n.T($"Saved ({DateTime.Now:HH:mm:ss})", $"Kaydedildi ({DateTime.Now:HH:mm:ss})");
         _lblAdvStatus.ForeColor = Color.FromArgb(30, 130, 75);
 
-        if (applySchedule && (periodicChanged || (_config.PeriodicEnabled && !TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.PeriodicTaskName))))
+        if (applySchedule && periodicChanged)
         {
             if (TaskSchedulerHelper.ApplyPeriodicTask(_config, out string? taskErr))
             {
@@ -1725,11 +1725,17 @@ internal sealed class GuiForm : Form
 
     private void OnFormFirstShown(object? sender, EventArgs e)
     {
-        bool mainExists = TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.MainTaskName);
+        var mainStatus = TaskSchedulerHelper.QueryTask(TaskSchedulerHelper.MainTaskName);
+        if (mainStatus.Presence == TaskPresence.Unknown)
+        {
+            _lblHeadline.Text = I18n.T("Task status unknown; automatic registration skipped.", "Görev durumu bilinmiyor; otomatik kurulum atlandı.");
+            return;
+        }
+        bool mainExists = mainStatus.Exists;
 
         // Opening a portable build or another checkout must not silently
         // redirect a task installed by an existing copy.
-        if (mainExists && !TaskSchedulerHelper.IsTaskPointingToCurrentExe(TaskSchedulerHelper.MainTaskName))
+        if (mainExists && !TaskSchedulerHelper.PointsToCurrentExe(TaskSchedulerHelper.MainTaskName, mainStatus))
         {
             _lblHeadline.Text = I18n.T(
                 "A scheduled task points to another executable. Apply scheduling settings explicitly to update it.",
@@ -1763,23 +1769,26 @@ internal sealed class GuiForm : Form
 
     private void RefreshTaskStatusBadge()
     {
-        bool mainOn = TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.MainTaskName);
-        bool perOn = TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.PeriodicTaskName);
-
+        var main = TaskSchedulerHelper.QueryTask(TaskSchedulerHelper.MainTaskName);
+        var periodic = TaskSchedulerHelper.QueryTask(TaskSchedulerHelper.PeriodicTaskName);
+        bool known = main.Presence != TaskPresence.Unknown && periodic.Presence != TaskPresence.Unknown;
         bool prevSuppress = _suppressEvents;
         _suppressEvents = true;
-        _chkQuickStartupWake.Checked = mainOn;
+        if (main.Presence != TaskPresence.Unknown)
+            _chkQuickStartupWake.Checked = main.Presence == TaskPresence.Enabled;
         _suppressEvents = prevSuppress;
-
-        _lblTaskBadge.ForeColor = (mainOn || perOn) ? Color.FromArgb(26, 125, 70) : Color.FromArgb(160, 95, 20);
-        string mainTxt = mainOn
-            ? I18n.T("Startup/Wake: Active", "Açılış/Uyku: Aktif")
-            : I18n.T("Startup/Wake: Off", "Açılış/Uyku: Kapalı");
-        string perTxt = perOn
-            ? I18n.T($"Periodic: Every {_config.PeriodicIntervalMinutes} min", $"Periyodik: Her {_config.PeriodicIntervalMinutes} dk'da bir")
-            : I18n.T("Periodic: Off", "Periyodik: Kapalı");
-
-        _lblTaskBadge.Text = $"{mainTxt}   |   {perTxt}";
+        _btnApplySchedule.Enabled = known;
+        _lblTaskBadge.ForeColor = known && (main.Presence == TaskPresence.Enabled || periodic.Presence == TaskPresence.Enabled)
+            ? Color.FromArgb(26, 125, 70) : Color.FromArgb(160, 95, 20);
+        string Format(TaskQueryResult result) => result.Presence switch
+        {
+            TaskPresence.Missing => I18n.T("Off", "Kapalı"),
+            TaskPresence.Disabled => I18n.T("Disabled", "Devre dışı"),
+            TaskPresence.Enabled => I18n.T("Registered", "Tanımlı"),
+            _ => I18n.T("Unknown", "Bilinmiyor")
+        };
+        _lblTaskBadge.Text = I18n.T("Startup/Wake: ", "Açılış/Uyku: ") + Format(main) +
+            "   |   " + I18n.T("Periodic: ", "Periyodik: ") + Format(periodic);
     }
 
     private void ApplyQuickScheduleSettings()
@@ -1802,12 +1811,13 @@ internal sealed class GuiForm : Form
         {
             okMain = TaskSchedulerHelper.InstallMainTask(out err1);
         }
-        else if (TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.MainTaskName))
+        else
         {
             okMain = TaskSchedulerHelper.DeleteTask(TaskSchedulerHelper.MainTaskName, out err1);
         }
 
-        bool okPer = TaskSchedulerHelper.ApplyPeriodicTask(_config, out string? err2);
+        string? err2 = null;
+        bool okPer = okMain && TaskSchedulerHelper.ApplyPeriodicTask(_config, out err2);
         RefreshTaskStatusBadge();
 
         if (okMain && okPer)
@@ -1827,7 +1837,8 @@ internal sealed class GuiForm : Form
     private void InstallTasksFromGui()
     {
         bool okMain = TaskSchedulerHelper.InstallMainTask(out string? err1);
-        bool okPer = TaskSchedulerHelper.ApplyPeriodicTask(_config, out string? err2);
+        string? err2 = null;
+        bool okPer = okMain && TaskSchedulerHelper.ApplyPeriodicTask(_config, out err2);
         RefreshTaskStatusBadge();
 
         if (okMain && okPer)

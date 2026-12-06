@@ -16,9 +16,15 @@ public static class TaskSchedulerHelper
     private static string Esc(string s) => SecurityElement.Escape(s) ?? s;
 
     private static string ExePath =>
-        PackageHelper.IsPackaged
-            ? PackageHelper.AliasExePath
-            : (Environment.ProcessPath ?? Path.Combine(AppConfig.AppDirectory, "AutoCamBrightness.exe"));
+        PackageHelper.IsPackaged ? PackageHelper.AliasExePath :
+            Path.Combine(AppContext.BaseDirectory, "AutoCamBrightness.exe");
+
+    private static bool HasLaunchTarget(out string? error)
+    {
+        if (File.Exists(ExePath)) { error = null; return true; }
+        error = "Application executable or execution alias is unavailable. Launch the published app and enable its alias before registering tasks.";
+        return false;
+    }
 
     internal static TaskQueryResult QueryTask(string name) => TaskQueryWorker.Query(name);
 
@@ -29,6 +35,7 @@ public static class TaskSchedulerHelper
 
     public static bool InstallMainTask(out string? error)
     {
+        if (!HasLaunchTarget(out error)) return false;
         string user = Esc(WindowsIdentity.GetCurrent().Name);
         string Evt(string provider, int id) =>
             "<EventTrigger><Enabled>true</Enabled><Subscription>" +
@@ -57,6 +64,7 @@ public static class TaskSchedulerHelper
             return DeleteTask(PeriodicTaskName, out error);
         }
 
+        if (!HasLaunchTarget(out error)) return false;
         string start = DateTime.Now.AddMinutes(1).ToString("yyyy-MM-dd'T'HH:mm:ss");
         string triggers =
             "<TimeTrigger>" +
@@ -86,7 +94,7 @@ public static class TaskSchedulerHelper
     public static bool CreateHotkeyShortcut(string hotkey, out string? shortcutPath, out string? error)
     {
         shortcutPath = null;
-        error = null;
+        if (!HasLaunchTarget(out error)) return false;
         try
         {
             string exe = ExePath;

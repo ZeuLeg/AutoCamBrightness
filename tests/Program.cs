@@ -593,6 +593,33 @@ Assert("Language alone opens GUI, not hardware adjustment", () =>
 Assert("Explicit dry run and verbosity remain supported", () =>
     CommandLine.TryParse(["--DRY-RUN", "--lang", "en", "--reason", "test run", "-v"], out var command, out _) &&
     command is { Action: "--dry-run", Language: "en", Reason: "test run", Verbose: true });
+Assert("Pre-captured gain survives exposure side effect", () =>
+{
+    var tx = new CameraControlTransaction();
+    var a = manual; var b = manual;
+    tx.Capture("exposure", () => a, s => { a = s; b = target; return true; }, 0, 100);
+    tx.Capture("gain", () => b, s => { b = s; return true; }, 0, 100);
+    tx.ApplyCaptured("exposure", target);
+    var restore = tx.Restore();
+    return a == manual && b == manual && restore.VerifiedCount == 2 && restore.FailedControls.Count == 0;
+});
+Assert("Cross-coupled controls cannot falsely report restoration", () =>
+{
+    var tx = new CameraControlTransaction();
+    var a = manual; var b = manual;
+    tx.Capture("exposure", () => a, s => { a = s; b = target; return true; }, 0, 100);
+    tx.Capture("gain", () => b, s => { b = s; a = target; return true; }, 0, 100);
+    tx.ApplyCaptured("exposure", target);
+    var restore = tx.Restore();
+    return restore.FailedControls.Count > 0 && !(a == manual && b == manual);
+});
+Assert("Captured controls are not written without a mutation", () =>
+{
+    var tx = new CameraControlTransaction();
+    int writes = 0;
+    tx.Capture("gain", () => manual, _ => { writes++; return true; }, 0, 100);
+    return tx.Restore().VerifiedCount == 0 && writes == 0;
+});
 Console.WriteLine($"Reliability regression suite: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;
 

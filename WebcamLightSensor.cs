@@ -313,58 +313,44 @@ public static unsafe class WebcamLightSensor
                 return false;
             }
 
-            // Never change a camera property unless its current mode/value
-            // were successfully read and can be restored.
+            // Capture all available original controls before the first Set.
+            // Drivers can couple exposure, gain, white balance and backlight.
             bool usedManualExposure = false;
             int? reportedExposure = null;
+            deadline.ThrowIfExpired();
+            ReaderGetService(pSourceReader, IID_IAMCameraControl, out pCamControl);
+            deadline.ThrowIfExpired();
+            ReaderGetService(pSourceReader, IID_IAMVideoProcAmp, out pProcAmp);
 
-            if (ReaderGetService(pSourceReader, IID_IAMCameraControl, out pCamControl) >= 0 && pCamControl != IntPtr.Zero)
+            bool canExposure = PrepareControl(controls, deadline, pCamControl, CameraControl_Exposure,
+                "Exposure", config.FixedExposureLog2Sec, out int targetExp);
+            bool canGain = PrepareControl(controls, deadline, pProcAmp, VideoProcAmp_Gain,
+                "Gain", null, out int targetGain);
+            bool canBacklight = PrepareControl(controls, deadline, pProcAmp, VideoProcAmp_BacklightCompensation,
+                "Backlight", 0, out int targetBacklight);
+            bool canWhiteBalance = PrepareControl(controls, deadline, pProcAmp, VideoProcAmp_WhiteBalance,
+                "White balance", null, out int targetWhiteBalance);
+            if (pCamControl != IntPtr.Zero && ControlGet(pCamControl, CameraControl_Exposure, out int exp, out _) >= 0)
+                reportedExposure = exp;
+
+            bool Apply(string name, int value) =>
+                controls.ApplyCaptured(name, new CameraControlState(value, Flags_Manual), deadline.ThrowIfExpired)
+                    == CameraControlApplyStatus.Applied;
+
+            if (config.UseFixedExposureIfSupported && canExposure)
             {
-                if (ControlGet(pCamControl, CameraControl_Exposure, out int exp, out _) >= 0)
-                    reportedExposure = exp;
-
-                if (config.UseFixedExposureIfSupported)
-                {
-                    var status = TryConfigureControl(controls, deadline, pCamControl, CameraControl_Exposure,
-                        "Exposure", config.FixedExposureLog2Sec, out int targetExp);
-                    if (status == CameraControlApplyStatus.Failed)
-                    {
-                        error = ControlApplyError("Exposure");
-                        return false;
-                    }
-                    if (status == CameraControlApplyStatus.Applied)
-                    {
-                        usedManualExposure = true;
-                        reportedExposure = targetExp;
-                    }
-                }
+                if (!Apply("Exposure", targetExp)) { error = ControlApplyError("Exposure"); return false; }
+                usedManualExposure = true;
+                reportedExposure = targetExp;
             }
-
-            if (ReaderGetService(pSourceReader, IID_IAMVideoProcAmp, out pProcAmp) >= 0 &&
-                pProcAmp != IntPtr.Zero)
+            if (usedManualExposure && canGain && !Apply("Gain", targetGain))
+            { error = ControlApplyError("Gain"); return false; }
+            if (config.LockBacklightAndWhiteBalance)
             {
-                if (usedManualExposure && TryConfigureControl(controls, deadline, pProcAmp,
-                        VideoProcAmp_Gain, "Gain", null, out _) == CameraControlApplyStatus.Failed)
-                {
-                    error = ControlApplyError("Gain");
-                    return false;
-                }
-
-                if (config.LockBacklightAndWhiteBalance)
-                {
-                    if (TryConfigureControl(controls, deadline, pProcAmp, VideoProcAmp_BacklightCompensation,
-                            "Backlight", 0, out _) == CameraControlApplyStatus.Failed)
-                    {
-                        error = ControlApplyError("Backlight");
-                        return false;
-                    }
-                    if (TryConfigureControl(controls, deadline, pProcAmp, VideoProcAmp_WhiteBalance,
-                            "White balance", null, out _) == CameraControlApplyStatus.Failed)
-                    {
-                        error = ControlApplyError("White balance");
-                        return false;
-                    }
-                }
+                if (canBacklight && !Apply("Backlight", targetBacklight))
+                { error = ControlApplyError("Backlight"); return false; }
+                if (canWhiteBalance && !Apply("White balance", targetWhiteBalance))
+                { error = ControlApplyError("White balance"); return false; }
             }
 
             int maxSettleExtra = config.WaitForStableExposure ? 16 : 0;
@@ -589,26 +575,23 @@ public static unsafe class WebcamLightSensor
         $"Camera control could not be applied and verified ({name}).",
         $"Kamera ayarı uygulanıp doğrulanamadı ({name}).");
 
-    private static CameraControlApplyStatus TryConfigureControl(CameraControlTransaction controls,
+    private static bool PrepareControl(CameraControlTransaction controls,
         CameraDeadline deadline, IntPtr control, int property, string name, int? requested, out int target)
     {
         target = 0;
         deadline.ThrowIfExpired();
-        if (ControlGetRange(control, property, out int min, out int max, out int step,
-                out int def, out int caps) < 0 || min > max || (caps & Flags_Manual) == 0)
-            return CameraControlApplyStatus.Unavailable;
-
-        // Align requested values to the step advertised by the driver.
+        if (control == IntPtr.Zero || ControlGetRange(control, property, out int min, out int max, out int step,
+                out int def, out int caps) < 0 || min > max)
+            return false;
         long value = Math.Clamp(requested ?? def, min, max);
-        if (step > 0)
-            value = min + ((value - min) / step) * step;
+        if (step > 0) value = min + ((value - min) / step) * step;
         target = (int)value;
 
         CameraControlState? Read() => ControlGet(control, property, out int val, out int flags) >= 0
             ? new CameraControlState(val, flags) : null;
         bool Write(CameraControlState state) => ControlSet(control, property, state.Value, state.Mode) >= 0;
-
-        return controls.TryApply(name, Read, Write, new CameraControlState(target, Flags_Manual), min, max, deadline.ThrowIfExpired);
+        bool captured = controls.Capture(name, Read, Write, min, max);
+        return captured && (caps & Flags_Manual) != 0;
     }
 
     private static double ComputeEstimatedLux(

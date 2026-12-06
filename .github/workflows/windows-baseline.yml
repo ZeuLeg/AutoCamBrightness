@@ -34,7 +34,8 @@ jobs:
       - name: Build
         run: dotnet build AutoCamBrightness.csproj --configuration Release -warnaserror
       - name: Publish standalone Windows x64 candidate
-        run: dotnet publish AutoCamBrightness.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true --output "${{ runner.temp }}/AutoCamBrightness-baseline"
+        shell: pwsh
+        run: ./build.ps1 -OutDir (Join-Path $env:RUNNER_TEMP "AutoCamBrightness-baseline")
       - name: Check executable and help command
         shell: pwsh
         run: |

@@ -43,6 +43,8 @@ Use `--task-status` to distinguish missing, registered/enabled, disabled and unk
 
 CLI commands require an explicit recognized action. Unknown flags, conflicting actions and malformed options are rejected before configuration loading or hardware access. GUI and CLI adjustment operations share a session-local gate; manual sliders persist a verified manual override pause when enabled. Sensor-driven adjustment checks brightness before and after measurement and cancels if it changed. Closing the GUI during an active operation waits for the bounded caller to finish.
 
+The camera worker captures readable exposure, gain, backlight and white balance states before changing any of them; it checks the captured set again after restoration and rejects measurements with unverified restoration. Unsupported/unreadable controls and forced termination remain limitations. `build.ps1` creates a self-contained x64 candidate in a new output directory and prints its SHA-256; it refuses to overwrite an existing directory. Task registration requires an actual app executable (or enabled packaged alias), not the `dotnet` host.
+
 Run the hardware-independent regression suite with `dotnet run --project tests/AutoCamBrightness.Tests.csproj -c Release`.
 
 ### Requirements

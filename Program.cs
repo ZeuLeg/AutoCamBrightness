@@ -92,6 +92,15 @@ internal static class Program
 
         bool Has(string flag) => args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
 
+        if (Has("--power-status"))
+        {
+            AttachParentConsoleIfNeeded();
+            var statusPower = PowerPolicy.Read();
+            var statusDecision = config.DecidePower(statusPower);
+            Console.WriteLine($"Source={statusPower.Source}; Saver={statusPower.Saver}; Allowed={statusDecision.Allowed}; Ceiling={statusDecision.Ceiling}; DimOnly={statusDecision.DimOnly}; Reason={statusDecision.Reason}");
+            return 0;
+        }
+
         if (Has("--brightness-status"))
         {
             AttachParentConsoleIfNeeded();
@@ -179,13 +188,13 @@ internal static class Program
             }
         }
 
-        if (isPeriodic && !PassesPeriodicGuards(config, state))
+        if (!isDryRun && isAuto && !PassesAutomaticGuards(config, state, isPeriodic))
         {
             return 0;
         }
 
-        // Logon / wake / manual triggers start fresh: clear any manual override pause
-        if (!isPeriodic && !isDryRun && state.ManualOverrideUntilUnixMs != 0)
+        // Only an explicit user request clears the manual override pause.
+        if (!isAuto && !isDryRun && state.ManualOverrideUntilUnixMs != 0)
         {
             state.ManualOverrideUntilUnixMs = 0;
             if (!state.TrySave(out string? stateError))
@@ -195,6 +204,18 @@ internal static class Program
         if (isAuto && !isPeriodic && config.WakeDelayMs > 0)
         {
             Thread.Sleep(config.WakeDelayMs);
+        }
+
+        var power = PowerPolicy.Read();
+        var decision = config.DecidePower(power);
+        if (!isDryRun && (!decision.Allowed ||
+            (isPeriodic && config.PeriodicPauseOnBattery && power.Source == PowerSource.Battery)))
+        {
+            string reason = decision.Allowed ? "Periodic measurement paused on battery" : decision.Reason;
+            string skip = $"[SKIP] Power policy: {reason} | Trigger={triggerReason}";
+            WriteVerbose(isVerbose, skip);
+            Log(config, skip);
+            return 0;
         }
 
         if (!WebcamLightSensor.TryMeasure(config, out var measurement, out string? camError) || measurement is null)
@@ -244,7 +265,20 @@ internal static class Program
             return 0;
         }
 
-        if (gotCurrent && Math.Abs(targetBrightness - currentBrightness) < config.MinChangeThreshold)
+        if (!gotCurrent)
+        {
+            WriteVerbose(isVerbose, "[SKIP] Current brightness unavailable; automatic write cancelled.");
+            return 3;
+        }
+        var constraint = decision.Constraint(power, currentBrightness);
+        if (constraint is null || !PowerPolicy.IsUnchanged(constraint, PowerPolicy.Read()))
+        {
+            WriteVerbose(isVerbose, "[SKIP] Power status changed during measurement.");
+            return 0;
+        }
+        targetBrightness = Math.Min(targetBrightness, constraint.Ceiling);
+        if (currentBrightness <= constraint.Ceiling &&
+            Math.Abs(targetBrightness - currentBrightness) < config.MinChangeThreshold)
         {
             if (!RecordApplied(state, currentBrightness, out string? stateError))
                 return ReportStorageFailure(args, "state.json", stateError ?? "");
@@ -255,10 +289,10 @@ internal static class Program
             return 0;
         }
 
-        if (!BrightnessController.TrySetBrightness(
+        if (!BrightnessController.TrySetAutomaticBrightness(
                 targetBrightness,
-                gotCurrent ? currentBrightness : null,
-                config.EffectiveTransitionMode,
+                currentBrightness,
+                config.EffectiveTransitionMode, constraint,
                 out int appliedBrightness, out string? setErr))
         {
             string errMsg = $"[ERR] SetBrightness failed ({triggerReason}): {setErr} | Target={targetBrightness}%";
@@ -287,20 +321,20 @@ internal static class Program
     /// Periodic runs are skipped when the session is locked, the user is idle,
     /// or the user has manually changed brightness since our last adjustment.
     /// </summary>
-    private static bool PassesPeriodicGuards(AppConfig config, RunState state)
+    private static bool PassesAutomaticGuards(AppConfig config, RunState state, bool isPeriodic)
     {
         if (IsSessionLocked())
         {
-            Log(config, "[SKIP] Periodic: session locked");
+            Log(config, "[SKIP] Automatic: session locked");
             return false;
         }
 
-        if (config.PeriodicSkipWhenIdleMinutes > 0)
+        if (isPeriodic && config.PeriodicSkipWhenIdleMinutes > 0)
         {
             double idleMin = GetIdleTime().TotalMinutes;
             if (idleMin >= config.PeriodicSkipWhenIdleMinutes)
             {
-                Log(config, $"[SKIP] Periodic: user idle {idleMin:F0} min");
+                Log(config, $"[SKIP] Automatic: user idle {idleMin:F0} min");
                 return false;
             }
         }
@@ -312,19 +346,23 @@ internal static class Program
 
         if (state.ManualOverrideUntilUnixMs > NowMs)
         {
-            Log(config, "[SKIP] Periodic: manual brightness override pause active");
+            Log(config, "[SKIP] Automatic: manual brightness override pause active");
             return false;
         }
 
-        if (state.LastAppliedBrightness >= 0 &&
-            BrightnessController.TryGetBrightness(out int cur, out _) &&
-            Math.Abs(cur - state.LastAppliedBrightness) > ManualChangeTolerance)
+        if (state.LastAppliedBrightness < 0) return true;
+        if (!BrightnessController.TryGetBrightness(out int cur, out _))
+        {
+            Log(config, "[SKIP] Automatic: cannot verify manual override");
+            return false;
+        }
+        if (Math.Abs(cur - state.LastAppliedBrightness) > ManualChangeTolerance)
         {
             state.ManualOverrideUntilUnixMs = NowMs + config.ManualOverridePauseMinutes * 60_000L;
             state.LastAppliedBrightness = cur;
             if (!state.TrySave(out string? stateError))
                 Log(config, $"[ERR] State save failed: {stateError}");
-            Log(config, $"[SKIP] Periodic: manual change detected ({cur}%), pausing {config.ManualOverridePauseMinutes} min");
+            Log(config, $"[SKIP] Automatic: manual change detected ({cur}%), pausing {config.ManualOverridePauseMinutes} min");
             return false;
         }
 

@@ -490,6 +490,63 @@ Assert("Stale initial brightness prevents automatic write", () =>
     return !BrightnessPolicy.TryApply(b, 50, BrightnessTransitionMode.Natural, out _, out _, _ => { },
         expectedInitial: 55) && b.Writes.Count == 0;
 });
+Assert("AC normal profile ignores battery cap", () =>
+    PowerPolicy.Decide(new(PowerSource.AC, false), BatteryBrightnessMode.Eco, 40, EnergySaverBrightnessMode.Pause) is { Allowed: true, Ceiling: 100 });
+Assert("Battery eco applies configurable ceiling", () =>
+    PowerPolicy.Decide(new(PowerSource.Battery, false), BatteryBrightnessMode.Eco, 40, EnergySaverBrightnessMode.Pause) is { Allowed: true, Ceiling: 40 });
+Assert("Battery pause blocks measurement", () =>
+    !PowerPolicy.Decide(new(PowerSource.Battery, false), BatteryBrightnessMode.Pause, 40, EnergySaverBrightnessMode.Normal).Allowed);
+Assert("Energy saver pause wins even on AC", () =>
+    !PowerPolicy.Decide(new(PowerSource.AC, true), BatteryBrightnessMode.Normal, 40, EnergySaverBrightnessMode.Pause).Allowed);
+Assert("Dim only never raises user brightness", () =>
+{
+    var power = new PowerSnapshot(PowerSource.Battery, true);
+    var decision = PowerPolicy.Decide(power, BatteryBrightnessMode.Eco, 40, EnergySaverBrightnessMode.DimOnly);
+    return decision.Constraint(power, 24)?.Ceiling == 24 &&
+        decision.Constraint(power, 56)?.Ceiling == 40 && decision.Constraint(power, null) is null;
+});
+Assert("Normal saver mode retains battery policy", () =>
+    PowerPolicy.Decide(new(PowerSource.Battery, true), BatteryBrightnessMode.Eco, 40, EnergySaverBrightnessMode.Normal) is { Allowed: true, Ceiling: 40 });
+Assert("Unknown power state fails closed", () =>
+    !PowerPolicy.Decide(PowerPolicy.Decode(false, 1, 0), BatteryBrightnessMode.Normal, 40, EnergySaverBrightnessMode.Normal).Allowed &&
+    !PowerPolicy.Decide(PowerPolicy.Decode(true, 255, 0), BatteryBrightnessMode.Normal, 40, EnergySaverBrightnessMode.Normal).Allowed &&
+    !PowerPolicy.Decide(PowerPolicy.Decode(true, 1, 255), BatteryBrightnessMode.Normal, 40, EnergySaverBrightnessMode.Normal).Allowed);
+Assert("Windows power status decoding", () =>
+    PowerPolicy.Decode(true, 0, 1) == new PowerSnapshot(PowerSource.Battery, true) &&
+    PowerPolicy.Decode(true, 1, 0) == new PowerSnapshot(PowerSource.AC, false));
+Assert("Power change invalidates an in-flight constraint", () =>
+{
+    var constraint = new PowerConstraint(new(PowerSource.AC, false), 100);
+    return PowerPolicy.IsUnchanged(constraint, new(PowerSource.AC, false)) &&
+        !PowerPolicy.IsUnchanged(constraint, new(PowerSource.Battery, false)) &&
+        !PowerPolicy.IsUnchanged(constraint, new(PowerSource.AC, true));
+});
+Assert("Power cap does not round upward to unsupported ceiling", () =>
+{
+    using var b = new FakeBrightness(20, [20, 30, 60, 100]);
+    return BrightnessPolicy.TryApply(b, 95, BrightnessTransitionMode.Instant, out int applied, out _,
+        maximumTarget: 40) && applied == 30 && b.Writes.SequenceEqual(new[] { 30 });
+});
+Assert("No supported level under power cap means no write", () =>
+{
+    using var b = new FakeBrightness(60, [50, 60, 100]);
+    return !BrightnessPolicy.TryApply(b, 20, BrightnessTransitionMode.Instant, out _, out _, maximumTarget: 40)
+        && b.Writes.Count == 0;
+});
+Assert("Power change during a transition prevents remaining writes", () =>
+{
+    using var b = new FakeBrightness(20, [20, 40, 60, 80, 100]);
+    var constraint = new PowerConstraint(new(PowerSource.AC, false), 100);
+    var actual = constraint.Expected;
+    try
+    {
+        BrightnessPolicy.TryApply(b, 100, BrightnessTransitionMode.Fast, out _, out _,
+            _ => actual = new(PowerSource.Battery, true),
+            () => { if (!PowerPolicy.IsUnchanged(constraint, actual)) throw new PowerChangedException(); });
+        return false;
+    }
+    catch (PowerChangedException) { return b.Writes.Count == 1; }
+});
 Console.WriteLine($"Reliability regression suite: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;
 

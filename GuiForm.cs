@@ -92,6 +92,9 @@ internal sealed class GuiForm : Form
     private Label _lblMinThreshold = null!;
     private NumericUpDown _numMinThreshold = null!;
     private ComboBox _cmbTransition = null!;
+    private ComboBox _cmbBatteryMode = null!, _cmbSaverMode = null!;
+    private NumericUpDown _numBatteryCeiling = null!;
+    private Label _lblBatteryMode = null!, _lblSaverMode = null!, _lblBatteryCeiling = null!;
     private Label _lblTransition = null!;
     private Label _lblWakeDelay = null!;
     private NumericUpDown _numWakeDelay = null!;
@@ -854,6 +857,15 @@ internal sealed class GuiForm : Form
         _cmbTransition = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
         _lblTransition = AddRow(_cmbTransition);
 
+        _cmbBatteryMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        _lblBatteryMode = AddRow(_cmbBatteryMode);
+        _numBatteryCeiling = new NumericUpDown { Minimum = 1, Maximum = 100, Value = 40 };
+        _lblBatteryCeiling = AddRow(_numBatteryCeiling);
+        _cmbSaverMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        _lblSaverMode = AddRow(_cmbSaverMode);
+        _cmbBatteryMode.SelectedIndexChanged += (_, _) =>
+            _numBatteryCeiling.Enabled = _cmbBatteryMode.SelectedIndex == (int)BatteryBrightnessMode.Eco;
+
         _numWakeDelay = new NumericUpDown { Minimum = 0, Maximum = 15000, Increment = 100, Value = 1200 };
         _lblWakeDelay = AddRow(_numWakeDelay);
 
@@ -1058,6 +1070,21 @@ internal sealed class GuiForm : Form
                 ? new object[] { "Anında", "Hızlı", "Doğal (5–20 sn)", "Çok yavaş (15–30 sn)" }
                 : new object[] { "Instant", "Fast", "Natural (5–20 s)", "Subtle (15–30 s)" });
             _cmbTransition.SelectedIndex = Math.Clamp(transitionIndex, 0, 3);
+            _lblBatteryMode.Text = I18n.T("On battery power:", "Pil kullanırken:");
+            _lblBatteryCeiling.Text = I18n.T("Battery maximum brightness (%):", "Pilde maksimum parlaklık (%):");
+            _lblSaverMode.Text = I18n.T("Windows Energy Saver:", "Windows Enerji Tasarrufu:");
+            int batteryIndex = _cmbBatteryMode.SelectedIndex < 0 ? (int)_config.BatteryMode : _cmbBatteryMode.SelectedIndex;
+            int saverIndex = _cmbSaverMode.SelectedIndex < 0 ? (int)_config.EnergySaverMode : _cmbSaverMode.SelectedIndex;
+            _cmbBatteryMode.Items.Clear();
+            _cmbBatteryMode.Items.AddRange(I18n.IsTr
+                ? new object[] { "Normal", "Enerji tasarruflu", "Otomatik ayarlamayı durdur" }
+                : new object[] { "Normal", "Energy-efficient", "Pause automatic adjustment" });
+            _cmbSaverMode.Items.Clear();
+            _cmbSaverMode.Items.AddRange(I18n.IsTr
+                ? new object[] { "Otomatik ayarlamayı durdur", "Yalnızca azalt", "Normal" }
+                : new object[] { "Pause automatic adjustment", "Dim only", "Normal" });
+            _cmbBatteryMode.SelectedIndex = Math.Clamp(batteryIndex, 0, 2);
+            _cmbSaverMode.SelectedIndex = Math.Clamp(saverIndex, 0, 2);
             _lblWakeDelay.Text = I18n.T("Startup / Wake Delay (ms):", "Açılış / Uykudan Uyanış Gecikmesi (ms):");
             _lblCooldown.Text = I18n.T("Auto-Trigger Cooldown (sec):", "Otomatik Tetikleme Cooldown Süresi (sn):");
 
@@ -1108,6 +1135,9 @@ internal sealed class GuiForm : Form
             _numMaxBrightness.Value = Math.Clamp(_config.MaxBrightness, 0, 100);
             _numMinThreshold.Value = Math.Clamp(_config.MinChangeThreshold, 0, 25);
             if (_cmbTransition.Items.Count > 0) _cmbTransition.SelectedIndex = (int)_config.EffectiveTransitionMode;
+            if (_cmbBatteryMode.Items.Count > 0) _cmbBatteryMode.SelectedIndex = (int)_config.BatteryMode;
+            if (_cmbSaverMode.Items.Count > 0) _cmbSaverMode.SelectedIndex = (int)_config.EnergySaverMode;
+            _numBatteryCeiling.Value = _config.BatteryMaxBrightness;
             _numWakeDelay.Value = Math.Clamp(_config.WakeDelayMs, 0, 15000);
             _numCooldown.Value = Math.Clamp(_config.CooldownSeconds, 0, 300);
             _chkPeriodicEnabled.Checked = _config.PeriodicEnabled;
@@ -1385,6 +1415,9 @@ internal sealed class GuiForm : Form
         _config.MinChangeThreshold = (int)_numMinThreshold.Value;
         _config.TransitionMode = (BrightnessTransitionMode)Math.Clamp(_cmbTransition.SelectedIndex, 0, 3);
         _config.SmoothTransition = _config.TransitionMode != BrightnessTransitionMode.Instant;
+        _config.BatteryMode = (BatteryBrightnessMode)Math.Clamp(_cmbBatteryMode.SelectedIndex, 0, 2);
+        _config.BatteryMaxBrightness = (int)_numBatteryCeiling.Value;
+        _config.EnergySaverMode = (EnergySaverBrightnessMode)Math.Clamp(_cmbSaverMode.SelectedIndex, 0, 2);
         _config.WakeDelayMs = (int)_numWakeDelay.Value;
         _config.CooldownSeconds = (int)_numCooldown.Value;
         _config.LuxCalibrationScaleK = (double)_numLuxScaleK.Value;
@@ -1586,6 +1619,10 @@ internal sealed class GuiForm : Form
 
     private static (string Headline, string Details, LightMeasurement? Measurement) ExecuteMeasurementWithReading(AppConfig config, bool applyBrightness)
     {
+        var power = PowerPolicy.Read();
+        var decision = config.DecidePower(power);
+        if (applyBrightness && !decision.Allowed)
+            return (I18n.T("Automatic adjustment paused by power policy.", "Güç politikası otomatik ayarlamayı durdurdu."), decision.Reason, null);
         if (!WebcamLightSensor.TryMeasure(config, out var m, out string? camErr) || m is null)
         {
             return (
@@ -1623,7 +1660,12 @@ internal sealed class GuiForm : Form
                 m);
         }
 
-        if (!BrightnessController.TrySetBrightness(target, gotCur ? cur : null, config.EffectiveTransitionMode, out int applied, out string? setErr))
+        var constraint = decision.Constraint(power, gotCur ? cur : null);
+        if (!gotCur || constraint is null || !PowerPolicy.IsUnchanged(constraint, PowerPolicy.Read()))
+            return (I18n.T("Automatic adjustment cancelled.", "Otomatik ayarlama iptal edildi."),
+                I18n.T("Power or brightness status is unavailable or changed.", "Güç veya parlaklık durumu okunamadı ya da değişti."), m);
+        target = Math.Min(target, constraint.Ceiling);
+        if (!BrightnessController.TrySetAutomaticBrightness(target, cur, config.EffectiveTransitionMode, constraint, out int applied, out string? setErr))
         {
             return (
                 I18n.T("Error: Failed to apply screen brightness.", "Hata: Parlaklık uygulanamadı."),

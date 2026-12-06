@@ -75,6 +75,47 @@ jobs:
             $process.Dispose()
           }
 
+      - name: Verify scheduler lookup on disposable Windows runner
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'AutoCamBrightness-baseline/AutoCamBrightness.exe'
+          $names = @('AutoCamBrightness','AutoCamBrightness-Periodic')
+          function Read-Status {
+            $start = [Diagnostics.ProcessStartInfo]::new($exe)
+            $start.ArgumentList.Add('--task-status')
+            $start.UseShellExecute = $false
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $process = [Diagnostics.Process]::Start($start)
+            try {
+              $out = $process.StandardOutput.ReadToEndAsync()
+              $err = $process.StandardError.ReadToEndAsync()
+              if (-not $process.WaitForExit(15000)) { throw 'Scheduler status timed out' }
+              if ($process.ExitCode -ne 0) { throw "Task status failed: $($out.Result) $($err.Result)" }
+              return $out.Result
+            } finally { $process.Dispose() }
+          }
+          $status = Read-Status
+          foreach ($name in $names) {
+            if ($status -notmatch "(?m)^$([regex]::Escape($name)): Missing;") { throw 'Expected clean runner task state' }
+          }
+          # A disabled, triggerless, harmless fixture in this disposable runner only.
+          $created = $false
+          try {
+            $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument '/c exit 0'
+            $settings = New-ScheduledTaskSettingsSet -Disable
+            Register-ScheduledTask -TaskName $names[0] -TaskPath '\' -Action $action -Settings $settings -User "$env:USERDOMAIN\$env:USERNAME" -RunLevel Limited -ErrorAction Stop | Out-Null
+            $created = $true
+            $status = Read-Status
+            if ($status -notmatch '(?m)^AutoCamBrightness: Disabled;' -or
+                $status -notmatch '(?m)^AutoCamBrightness-Periodic: Missing;') { throw "Incorrect fixture status: $status" }
+            Enable-ScheduledTask -TaskName $names[0] -TaskPath '\' -ErrorAction Stop | Out-Null
+            if ((Read-Status) -notmatch '(?m)^AutoCamBrightness: Enabled;') { throw 'Enabled state not recognized' }
+          } finally {
+            if ($created) { Unregister-ScheduledTask -TaskName $names[0] -TaskPath '\' -Confirm:$false -ErrorAction Stop }
+          }
+          if ((Read-Status) -notmatch '(?m)^AutoCamBrightness: Missing;') { throw 'Fixture removal not verified' }
+          Write-Host 'Scheduler lookup verified: missing, disabled, enabled, removed'
       - name: Build unsigned MSIX validation candidate
         shell: pwsh
         run: |

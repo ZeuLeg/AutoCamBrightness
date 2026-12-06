@@ -29,6 +29,8 @@ jobs:
           $actual = (dotnet --version).Trim()
           if ($actual -ne $expected) { throw "Expected SDK $expected, got $actual" }
           dotnet --info
+      - name: Camera selection regression tests
+        run: dotnet run --project tests/AutoCamBrightness.Tests.csproj --configuration Release
       - name: Build
         run: dotnet build AutoCamBrightness.csproj --configuration Release
       - name: Publish standalone Windows x64 candidate

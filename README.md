@@ -22,6 +22,11 @@ Most Windows laptops ship without a dedicated hardware Ambient Light Sensor (ALS
 - **Automatic Localization (`English` & `Türkçe`):** Automatically opens in **English** on English/international Windows systems and in **Türkçe** on Turkish Windows systems, with a live language switcher in the header.
 - **Optional Periodic Measurement:** Re-measure every *N* minutes (configurable, 1–240) to adapt to changing light. Implemented as a separate scheduled task, so there is still **no background process**. Periodic runs are skipped automatically when the session is locked, when you have been idle, optionally on battery, and **when you have manually changed the brightness yourself** (automatic adjustments pause for a configurable time).
 
+### Camera selection
+Automatic selection checks Windows Plug and Play device information and excludes known virtual and infrared sources. If no physical camera can be identified, or multiple physical cameras cannot be distinguished, the app skips measurement and asks you to choose a camera in Advanced Settings. Explicit camera selections remain supported; identical camera names cannot yet be distinguished. Some driver configurations may require manual selection.
+
+Run the hardware-independent regression suite with `dotnet run --project tests/AutoCamBrightness.Tests.csproj -c Release`.
+
 ### Requirements
 - Windows 10 or Windows 11 (x64) with a laptop internal display (`\\.\LCD`) and integrated webcam
 - [.NET 10 Desktop Runtime / SDK](https://dotnet.microsoft.com/download) (or target `net8.0-windows` / `net9.0-windows` in `AutoCamBrightness.csproj`)

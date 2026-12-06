@@ -35,6 +35,8 @@ public static unsafe class WebcamLightSensor
     private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE = new("c60ac5fe-252a-478f-a0ef-bc8fa5f7cad3");
     private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID = new("8ac3587a-4ae7-42d8-99e0-0a6013eef90f");
     private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME = new("60d0e559-52f8-4fa2-bbce-acdb34a8ec01");
+    private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_HW_SOURCE = new("de7046ba-54d6-4487-a2a4-ec7c0d1bd163");
+    private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK = new("58f0aad8-22bf-4f8a-bb3d-d2c4978c6e2f");
     private static readonly Guid MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = new("fb394f3d-ccf1-42ee-bbb3-f9b845d5681d");
 
     private static readonly Guid MF_MT_MAJOR_TYPE = new("48eba18e-f8c9-4687-bf11-0a74c9f96a8f");
@@ -194,44 +196,41 @@ public static unsafe class WebcamLightSensor
                 return false;
             }
 
-            string selectedName = "Integrated Webcam";
             var devices = (IntPtr*)ppDevices;
-
-            for (int pass = 0; pass < 2 && selectedIndex < 0; pass++)
+            var cameras = new List<CameraCandidate>();
+            for (int i = 0; i < (int)deviceCount; i++)
             {
-                for (int i = 0; i < (int)deviceCount; i++)
-                {
-                    string name = GetFriendlyName(devices[i]) ?? $"Camera #{i}";
-
-                    if (!string.IsNullOrWhiteSpace(config.CameraNameFilter))
-                    {
-                        if (name.Contains(config.CameraNameFilter, StringComparison.OrdinalIgnoreCase))
-                        {
-                            selectedIndex = i;
-                            selectedName = name;
-                            break;
-                        }
-                        continue;
-                    }
-
-                    if (pass == 0 && IsLikelyIrOrVirtualCamera(name))
-                    {
-                        continue;
-                    }
-
-                    selectedIndex = i;
-                    selectedName = name;
-                    break;
-                }
+                string name = GetFriendlyName(devices[i]) ?? $"Camera #{i}";
+                bool? hardware = AttrGetUINT32(devices[i], MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_HW_SOURCE,
+                    out uint hw) >= 0 ? hw != 0 : null;
+                string? symbolicLink = GetAttributeString(devices[i], MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK);
+                string? enumerator = CameraDeviceMetadata.GetEnumerator(symbolicLink);
+                cameras.Add(new CameraCandidate(i, name, hardware, enumerator));
             }
 
-            if (selectedIndex < 0)
+            var selection = CameraSelection.Select(cameras, config.CameraNameFilter);
+            if (selection.Camera is null)
             {
-                error = I18n.T(
-                    $"No camera matched filter ('{config.CameraNameFilter}').",
-                    $"Filtreyle eşleşen kamera bulunamadı ('{config.CameraNameFilter}').");
+                error = selection.Status switch
+                {
+                    CameraSelectionStatus.FilterNotFound => I18n.T(
+                        $"No camera matched filter ('{config.CameraNameFilter}').",
+                        $"Filtreyle eşleşen kamera bulunamadı ('{config.CameraNameFilter}')."),
+                    CameraSelectionStatus.AmbiguousFilter => I18n.T(
+                        "Multiple cameras match the selected name. Choose a unique camera name in Advanced Settings.",
+                        "Birden fazla kamera seçilen adla eşleşiyor. Gelişmiş Ayarlar'da benzersiz bir kamera adı seçin."),
+                    CameraSelectionStatus.MultipleAutomaticCameras => I18n.T(
+                        "Multiple physical cameras found. Select a camera explicitly in Advanced Settings.",
+                        "Birden fazla fiziksel kamera bulundu. Gelişmiş Ayarlar'da kamerayı açıkça seçin."),
+                    _ => I18n.T(
+                        "No suitable physical camera could be identified safely. Select a camera explicitly in Advanced Settings.",
+                        "Uygun fiziksel kamera güvenle belirlenemedi. Gelişmiş Ayarlar'da kamerayı açıkça seçin.")
+                };
                 return false;
             }
+
+            selectedIndex = selection.Camera.Index;
+            string selectedName = selection.Camera.Name;
 
             hr = ActivateMediaSource(devices[selectedIndex], out pMediaSource);
             if (hr < 0 || pMediaSource == IntPtr.Zero)
@@ -873,36 +872,24 @@ public static unsafe class WebcamLightSensor
         }
     }
 
-    private static bool IsLikelyIrOrVirtualCamera(string name)
-    {
-        return name.Contains("IR ", StringComparison.OrdinalIgnoreCase)
-            || name.EndsWith(" IR", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Infrared", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("OBS", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Virtual", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Nvidia Broadcast", StringComparison.OrdinalIgnoreCase);
-    }
+    private static string? GetFriendlyName(IntPtr pActivate) =>
+        GetAttributeString(pActivate, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME);
 
-    private static string? GetFriendlyName(IntPtr pActivate)
+    private static string? GetAttributeString(IntPtr pActivate, Guid key)
     {
-        Guid key = MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME;
         IntPtr pStr = IntPtr.Zero;
         uint cch = 0;
         var vtbl = *(IntPtr**)pActivate;
         var fn = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, uint*, int>)vtbl[13];
         int hr = fn(pActivate, &key, &pStr, &cch);
-        if (hr >= 0 && pStr != IntPtr.Zero)
+        try
         {
-            try
-            {
-                return Marshal.PtrToStringUni(pStr);
-            }
-            finally
-            {
-                Marshal.FreeCoTaskMem(pStr);
-            }
+            return hr >= 0 && pStr != IntPtr.Zero ? Marshal.PtrToStringUni(pStr) : null;
         }
-        return null;
+        finally
+        {
+            if (pStr != IntPtr.Zero) Marshal.FreeCoTaskMem(pStr);
+        }
     }
 
     // --- Direct COM vtable wrappers ---
@@ -916,6 +903,16 @@ public static unsafe class WebcamLightSensor
             release(pUnk);
             pUnk = IntPtr.Zero;
         }
+    }
+
+    private static int AttrGetUINT32(IntPtr pAttr, Guid key, out uint val)
+    {
+        uint tmp = 0;
+        var vtbl = *(IntPtr**)pAttr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, uint*, int>)vtbl[7];
+        int hr = fn(pAttr, &key, &tmp);
+        val = tmp;
+        return hr;
     }
 
     private static int AttrGetUINT64(IntPtr pAttr, Guid key, out ulong val)

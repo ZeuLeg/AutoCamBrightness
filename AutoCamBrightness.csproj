@@ -12,4 +12,8 @@
     <RootNamespace>AutoCamBrightness</RootNamespace>
   </PropertyGroup>
 
+  <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
+  </ItemGroup>
+
 </Project>

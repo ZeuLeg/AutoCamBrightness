@@ -1523,25 +1523,34 @@ internal sealed class GuiForm : Form
     private void PopulateCameraDropdown()
     {
         _cmbCamera.Items.Clear();
-        _cmbCamera.Items.Add(I18n.T("Auto (Built-in RGB Camera)", "Otomatik (Dahili RGB Kamera)"));
+        _cmbCamera.Items.Add(I18n.T("Auto (Physical Camera)", "Otomatik (Fiziksel Kamera)"));
 
         var cams = WebcamLightSensor.ListCameraNames();
-        if (!string.IsNullOrWhiteSpace(_config.CameraNameFilter) &&
-            !cams.Contains(_config.CameraNameFilter, StringComparer.OrdinalIgnoreCase))
-        {
-            cams.Insert(0, _config.CameraNameFilter);
-        }
-
         int selectedIdx = 0;
-        for (int i = 0; i < cams.Count; i++)
+        if (!string.IsNullOrWhiteSpace(_config.CameraNameFilter))
         {
-            _cmbCamera.Items.Add(cams[i]);
-            if (!string.IsNullOrWhiteSpace(_config.CameraNameFilter) &&
-                cams[i].Contains(_config.CameraNameFilter, StringComparison.OrdinalIgnoreCase))
+            string filter = _config.CameraNameFilter.Trim();
+            int exact = cams.FindIndex(c => c.Equals(filter, StringComparison.OrdinalIgnoreCase));
+            if (exact >= 0)
             {
-                selectedIdx = i + 1;
+                selectedIdx = exact + 1;
+            }
+            else
+            {
+                var partial = cams.Select((name, index) => (name, index))
+                    .Where(c => c.name.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (partial.Length == 1)
+                    selectedIdx = partial[0].index + 1;
+                else
+                {
+                    // Preserve an unavailable/ambiguous explicit preference instead
+                    // of silently replacing it with an unrelated camera.
+                    cams.Insert(0, filter);
+                    selectedIdx = 1;
+                }
             }
         }
+        foreach (string name in cams) _cmbCamera.Items.Add(name);
         _cmbCamera.SelectedIndex = selectedIdx;
     }
 

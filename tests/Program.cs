@@ -547,6 +547,34 @@ Assert("Power change during a transition prevents remaining writes", () =>
     }
     catch (PowerChangedException) { return b.Writes.Count == 1; }
 });
+Assert("Only explicit task-not-found HRESULT means missing", () =>
+    TaskQueryPolicy.LookupFailure(unchecked((int)0x80070002)).Presence == TaskPresence.Missing &&
+    TaskQueryPolicy.LookupFailure(unchecked((int)0x80070005)).Presence == TaskPresence.Unknown &&
+    TaskQueryPolicy.LookupFailure(unchecked((int)0x800706BA)).Presence == TaskPresence.Unknown);
+const string taskXml = """
+<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Actions><Exec><Command>C:\Test &amp; Tools\AutoCamBrightness.exe</Command><Arguments>--auto</Arguments></Exec></Actions></Task>
+""";
+Assert("Task XML parses escaped paths and enabled state", () =>
+{
+    var status = TaskQueryPolicy.Parse(true, taskXml);
+    return status.Presence == TaskPresence.Enabled && status.Matches(@"C:\Test & Tools\AutoCamBrightness.exe", "--auto");
+});
+Assert("Disabled task is present, not missing", () =>
+    TaskQueryPolicy.Parse(false, taskXml) is { Presence: TaskPresence.Disabled, Exists: true });
+Assert("Wrong executable or trigger argument is not a match", () =>
+{
+    var status = TaskQueryPolicy.Parse(true, taskXml);
+    return !status.Matches(@"C:\Other\AutoCamBrightness.exe", "--auto") &&
+        !status.Matches(@"C:\Test & Tools\AutoCamBrightness.exe", "--periodic");
+});
+Assert("Unexpected multiple actions cannot match current executable", () =>
+{
+    string xml = taskXml.Replace("</Actions>", "<Exec><Command>other.exe</Command></Exec></Actions>");
+    return !TaskQueryPolicy.Parse(true, xml).Matches(@"C:\Test & Tools\AutoCamBrightness.exe", "--auto");
+});
+Assert("Malformed or unrelated XML means unknown", () =>
+    TaskQueryPolicy.Parse(true, "<broken").Presence == TaskPresence.Unknown &&
+    TaskQueryPolicy.Parse(true, "<Other/>").Presence == TaskPresence.Unknown);
 Console.WriteLine($"Reliability regression suite: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;
 

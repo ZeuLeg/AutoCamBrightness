@@ -68,21 +68,25 @@ internal static class Program
         if (args.Length == 1 && args[0] == CameraWorker.Argument)
             return CameraWorker.Run();
 
-        AppConfig config;
-        try { config = AppConfig.LoadOrCreate(); }
-        catch (Exception ex) when (AtomicJsonFile.IsStorageError(ex))
-        {
-            return ReportStorageFailure(args, "config.json", ex.Message);
-        }
-
+        string? languageOverride = null;
         for (int i = 0; i < args.Length - 1; i++)
         {
             if (args[i].Equals("--lang", StringComparison.OrdinalIgnoreCase))
             {
-                I18n.ApplyLanguageSetting(args[i + 1]);
+                languageOverride = args[i + 1];
                 break;
             }
         }
+
+        AppConfig config;
+        try { config = AppConfig.LoadOrCreate(); }
+        catch (Exception ex) when (AtomicJsonFile.IsStorageError(ex))
+        {
+            I18n.ApplyLanguageSetting(languageOverride);
+            return ReportStorageFailure(args, "config.json", ex.Message);
+        }
+        if (languageOverride is not null)
+            I18n.ApplyLanguageSetting(languageOverride);
 
         bool Has(string flag) => args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
 
@@ -262,7 +266,13 @@ internal static class Program
         }
 
         if (!RecordApplied(state, appliedBrightness, out string? saveError))
-            return ReportStorageFailure(args, "state.json", saveError ?? "");
+        {
+            string message = I18n.T("Brightness was verified, but runtime state could not be saved.",
+                "Parlaklık doğrulandı, ancak çalışma durumu kaydedilemedi.");
+            Log(config, $"[ERR] {message} {saveError}");
+            WriteVerbose(isVerbose, message);
+            return ReportStorageFailure(args, "state.json", message + " " + saveError);
+        }
         string fromStr = gotCurrent ? $"{currentBrightness}%" : "?";
         WriteVerbose(isVerbose, I18n.T(
             $"Success: Screen brightness verified {fromStr} -> {appliedBrightness}% (requested {targetBrightness}%).",

@@ -26,7 +26,9 @@ if (args.Length >= 1 && args[0] == "--test-worker")
     {
         // This marker proves the caller did not forcibly terminate the peer.
         Thread.Sleep(1500);
-        File.WriteAllText(args[2], "cleanup complete");
+        string pending = args[2] + ".pending";
+        File.WriteAllText(pending, "cleanup complete");
+        File.Move(pending, args[2]);
     }
     try
     {

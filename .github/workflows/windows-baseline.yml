@@ -117,6 +117,79 @@ jobs:
           }
           if ((Read-Status) -notmatch '(?m)^AutoCamBrightness: Missing;') { throw 'Fixture removal not verified' }
           Write-Host 'Scheduler lookup verified: missing, disabled, enabled, removed'
+      - name: Verify application task registration and removal
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'AutoCamBrightness-baseline'
+          $exe = Join-Path $dir 'AutoCamBrightness.exe'
+          $names = @('AutoCamBrightness','AutoCamBrightness-Periodic')
+          function Invoke-App([string]$action) {
+            $start = [Diagnostics.ProcessStartInfo]::new($exe)
+            $start.WorkingDirectory = $dir
+            foreach ($arg in @($action,'--lang','en')) { $start.ArgumentList.Add($arg) }
+            $start.UseShellExecute = $false
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $p = [Diagnostics.Process]::Start($start)
+            try {
+              $o = $p.StandardOutput.ReadToEndAsync()
+              $e = $p.StandardError.ReadToEndAsync()
+              if (!$p.WaitForExit(45000)) { throw "Application command timed out: $action" }
+              if ($p.ExitCode -ne 0) { throw "$action failed: $($o.Result) $($e.Result)" }
+              Write-Host $o.Result
+            } finally { $p.Dispose() }
+          }
+          function OwnedTasks {
+            @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object TaskName -in $names)
+          }
+          if (@(OwnedTasks).Count -ne 0) { throw 'Expected disposable runner with no existing app tasks' }
+          $config = Join-Path $dir 'config.json'
+          Invoke-App '--help'
+          $cfg = Get-Content $config -Raw | ConvertFrom-Json
+          $cfg.PeriodicEnabled = $true
+          $cfg.PeriodicIntervalMinutes = 240
+          $cfg.PeriodicPauseOnBattery = $true
+          $cfg.BatteryMode = 2
+          $cfg.EnergySaverMode = 0
+          $cfg | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $config -Encoding utf8
+          try {
+            Invoke-App '--install-task'
+            foreach ($name in $names) {
+              $task = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop
+              [xml]$xml = Export-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop
+              $ns = [Xml.XmlNamespaceManager]::new($xml.NameTable)
+              $ns.AddNamespace('t','http://schemas.microsoft.com/windows/2004/02/mit/task')
+              function Value([string]$xpath) { $xml.SelectSingleNode($xpath,$ns).InnerText }
+              $expectedArgs = if ($name -eq $names[0]) { '--auto' } else { '--periodic' }
+              if ((Value '//t:Actions/t:Exec/t:Command') -ne $exe -or
+                  (Value '//t:Actions/t:Exec/t:Arguments') -ne $expectedArgs -or
+                  (Value '//t:Actions/t:Exec/t:WorkingDirectory') -ne $dir) { throw "Invalid action: $name" }
+              if ($task.State -eq 'Disabled' -or
+                  (Value '//t:Settings/t:MultipleInstancesPolicy') -ne 'IgnoreNew' -or
+                  (Value '//t:Settings/t:WakeToRun') -ne 'false' -or
+                  (Value '//t:Settings/t:ExecutionTimeLimit') -ne 'PT2M') { throw "Invalid settings: $name" }
+              if ($name -eq $names[0]) {
+                if ($xml.SelectNodes('//t:Triggers/t:LogonTrigger',$ns).Count -ne 1 -or
+                    $xml.SelectNodes('//t:Triggers/t:EventTrigger',$ns).Count -ne 3) { throw 'Invalid logon/wake triggers' }
+              } else {
+                if ((Value '//t:TimeTrigger/t:Repetition/t:Interval') -ne 'PT4H' -and
+                    (Value '//t:TimeTrigger/t:Repetition/t:Interval') -ne 'PT240M') { throw 'Invalid periodic interval' }
+                if ((Value '//t:Settings/t:DisallowStartIfOnBatteries') -ne 'true') { throw 'Invalid periodic battery policy' }
+              }
+              Write-Host "Native registration XML verified: $name"
+            }
+            # Exercise idempotent removal as well as first removal.
+            Invoke-App '--uninstall-task'
+            if (@(OwnedTasks).Count -ne 0) { throw 'Application removal incomplete' }
+            Invoke-App '--uninstall-task'
+            if (@(OwnedTasks).Count -ne 0) { throw 'Repeated uninstall changed state' }
+            Write-Host 'Application task registration and removal verified'
+          } finally {
+            # Only clean these two fixture names on the fresh hosted runner.
+            foreach ($task in @(OwnedTasks)) {
+              Unregister-ScheduledTask -TaskName $task.TaskName -TaskPath '\' -Confirm:$false -ErrorAction Stop
+            }
+          }
       - name: Build unsigned MSIX validation candidate
         shell: pwsh
         run: |

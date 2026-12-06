@@ -23,3 +23,9 @@ last_run.stamp
 *.lnk
 config.json
 state.json
+
+# Atomic persistence sidecars
+config.json.lock
+state.json.lock
+config.json.*.tmp
+state.json.*.tmp

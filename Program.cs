@@ -12,34 +12,28 @@ internal sealed class RunState
     public long ManualOverrideUntilUnixMs { get; set; }
 
     private static string FilePath => Path.Combine(AppConfig.AppDirectory, "state.json");
+    private string? _revision;
 
     public static RunState Load()
     {
-        try
-        {
-            if (File.Exists(FilePath))
-            {
-                return JsonSerializer.Deserialize<RunState>(File.ReadAllText(FilePath)) ?? new RunState();
-            }
-        }
-        catch
-        {
-            // Corrupt state is harmless; start fresh
-        }
-        return new RunState();
+        var snapshot = AtomicJsonFile.Read<RunState>(FilePath);
+        if (snapshot is null) return new RunState();
+        var state = snapshot.Value;
+        if (state.LastAppliedBrightness is < -1 or > 100 ||
+            state.LastRunUnixMs < 0 || state.ManualOverrideUntilUnixMs < 0)
+            throw new JsonException("Invalid runtime state.");
+        state._revision = snapshot.Revision;
+        return state;
     }
 
-    public void Save()
+    public bool TrySave(out string? error)
     {
-        try
-        {
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(this));
-        }
-        catch
-        {
-            // Ignore write errors
-        }
+        if (!AtomicJsonFile.TrySave(FilePath, this, _revision, out var revision, out error))
+            return false;
+        _revision = revision;
+        return true;
     }
+
 }
 
 internal static class Program
@@ -74,7 +68,12 @@ internal static class Program
         if (args.Length == 1 && args[0] == CameraWorker.Argument)
             return CameraWorker.Run();
 
-        var config = AppConfig.LoadOrCreate();
+        AppConfig config;
+        try { config = AppConfig.LoadOrCreate(); }
+        catch (Exception ex) when (AtomicJsonFile.IsStorageError(ex))
+        {
+            return ReportStorageFailure(args, "config.json", ex.Message);
+        }
 
         for (int i = 0; i < args.Length - 1; i++)
         {
@@ -157,7 +156,12 @@ internal static class Program
             return 0;
         }
 
-        var state = RunState.Load();
+        RunState state;
+        try { state = isDryRun ? new RunState() : RunState.Load(); }
+        catch (Exception ex) when (AtomicJsonFile.IsStorageError(ex))
+        {
+            return ReportStorageFailure(args, "state.json", ex.Message);
+        }
 
         if (isAuto && config.CooldownSeconds > 0)
         {
@@ -178,7 +182,8 @@ internal static class Program
         if (!isPeriodic && !isDryRun && state.ManualOverrideUntilUnixMs != 0)
         {
             state.ManualOverrideUntilUnixMs = 0;
-            state.Save();
+            if (!state.TrySave(out string? stateError))
+                return ReportStorageFailure(args, "state.json", stateError ?? "");
         }
 
         if (isAuto && !isPeriodic && config.WakeDelayMs > 0)
@@ -235,7 +240,8 @@ internal static class Program
 
         if (gotCurrent && Math.Abs(targetBrightness - currentBrightness) < config.MinChangeThreshold)
         {
-            RecordApplied(state, currentBrightness);
+            if (!RecordApplied(state, currentBrightness, out string? stateError))
+                return ReportStorageFailure(args, "state.json", stateError ?? "");
             WriteVerbose(isVerbose, I18n.T(
                 $"Brightness difference is below threshold ({currentBrightness}% -> {targetBrightness}%), unchanged.",
                 $"Parlaklık farkı eşik değerinden küçük (%{currentBrightness} -> %{targetBrightness}), değiştirilmedi."));
@@ -255,7 +261,8 @@ internal static class Program
             return 3;
         }
 
-        RecordApplied(state, appliedBrightness);
+        if (!RecordApplied(state, appliedBrightness, out string? saveError))
+            return ReportStorageFailure(args, "state.json", saveError ?? "");
         string fromStr = gotCurrent ? $"{currentBrightness}%" : "?";
         WriteVerbose(isVerbose, I18n.T(
             $"Success: Screen brightness verified {fromStr} -> {appliedBrightness}% (requested {targetBrightness}%).",
@@ -303,7 +310,8 @@ internal static class Program
         {
             state.ManualOverrideUntilUnixMs = NowMs + config.ManualOverridePauseMinutes * 60_000L;
             state.LastAppliedBrightness = cur;
-            state.Save();
+            if (!state.TrySave(out string? stateError))
+                Log(config, $"[ERR] State save failed: {stateError}");
             Log(config, $"[SKIP] Periodic: manual change detected ({cur}%), pausing {config.ManualOverridePauseMinutes} min");
             return false;
         }
@@ -333,19 +341,43 @@ internal static class Program
         return TimeSpan.FromMilliseconds(idleMs);
     }
 
-    private static void RecordApplied(RunState state, int brightness)
+    private static bool RecordApplied(RunState state, int brightness, out string? error)
     {
         state.LastRunUnixMs = NowMs;
         state.LastAppliedBrightness = brightness;
-        state.Save();
+        return state.TrySave(out error);
     }
 
-    /// <summary>Called by the GUI after it applies an automatic adjustment.</summary>
-    internal static void RecordAppliedBrightness(int brightness)
+    internal static bool RecordAppliedBrightness(int brightness, out string? error)
     {
-        var state = RunState.Load();
-        state.ManualOverrideUntilUnixMs = 0;
-        RecordApplied(state, brightness);
+        try
+        {
+            var state = RunState.Load();
+            state.ManualOverrideUntilUnixMs = 0;
+            return RecordApplied(state, brightness, out error);
+        }
+        catch (Exception ex) when (AtomicJsonFile.IsStorageError(ex))
+        {
+            error = ex.Message;
+            return false;
+        }
+    }
+
+    private static int ReportStorageFailure(string[] args, string file, string error)
+    {
+        string message = I18n.T(
+            $"{file}: safe storage operation failed. Existing file preserved. {error}",
+            $"{file}: güvenli dosya işlemi başarısız. Mevcut dosya korundu. {error}");
+        if (args.Length == 0 || args.Any(a => a is "--gui" or "--panel"))
+            System.Windows.Forms.MessageBox.Show(message, "AutoCamBrightness",
+                System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Error);
+        else
+        {
+            AttachParentConsoleIfNeeded();
+            WriteVerbose(true, message);
+            System.Diagnostics.Trace.TraceError(message);
+        }
+        return 4;
     }
 
     private static int InstallTasks(AppConfig config)

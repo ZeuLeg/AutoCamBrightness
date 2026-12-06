@@ -31,6 +31,8 @@ Camera enumeration and measurement run in short-lived isolated child processes. 
 
 Use `--brightness-status` to read the active display brightness, backend and supported-level count without writing brightness. WMI uses Microsoft System.Management (pinned 10.0.15). Multiple active brightness-capable WMI displays fail safely; external monitors and DDC/CI remain out of scope. Legacy fallback preserves the inactive AC/DC setting. No fallback is attempted after a write failure.
 
+Configuration and runtime-state files use a same-directory flushed temporary file and atomic replacement. A persistent sidecar lock serializes cooperating writers; stale revisions are rejected instead of silently overwriting newer data. Invalid JSON is preserved, and automatic adjustment stops until the file is corrected. External editors do not participate in the lock protocol; do not edit JSON concurrently with saves. `--dry-run` does not update runtime state.
+
 Run the hardware-independent regression suite with `dotnet run --project tests/AutoCamBrightness.Tests.csproj -c Release`.
 
 ### Requirements
@@ -87,7 +89,7 @@ Run the hardware-independent regression suite with `dotnet run --project tests/A
 | `AutoCamBrightness.exe --lang en` | Overrides UI/CLI language (`en`, `tr`, or `auto`) |
 
 ### Configuration (`config.json`)
-A `config.json` file is automatically generated next to `AutoCamBrightness.exe` on first run (see [`config.example.json`](config.example.json) for a documented template). All settings can also be edited directly from the **Manual Calibration** and **Advanced Settings** tabs.
+A `config.json` file is automatically generated in the application directory on first run (see [`config.example.json`](config.example.json) for a documented template). All settings can also be edited directly from the **Manual Calibration** and **Advanced Settings** tabs.
 
 ### License
 Released under the [MIT License](LICENSE).

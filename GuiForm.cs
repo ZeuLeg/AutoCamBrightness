@@ -202,7 +202,7 @@ internal sealed class GuiForm : Form
                 _ => "auto"
             };
             I18n.ApplyLanguageSetting(_config.Language);
-            _config.Save();
+            if (!SaveConfig()) return;
             ApplyLocalization();
         };
 
@@ -504,7 +504,7 @@ internal sealed class GuiForm : Form
             _config.Mode = _cmbCalibMode.SelectedIndex == 0
                 ? CalibrationMode.DirectSensorY
                 : CalibrationMode.EstimatedLux;
-            _config.Save();
+            if (!SaveConfig()) return;
             RefreshCalibrationGridFromConfig();
         };
         modeBar.Controls.Add(_lblCalibModeCaption);
@@ -1153,7 +1153,23 @@ internal sealed class GuiForm : Form
         _pnlCurveChart?.Invalidate();
     }
 
-    private void SaveGridToConfig(bool showToast)
+    private bool SaveConfig()
+    {
+        try
+        {
+            if (_config.TrySave(out string? error)) return true;
+            MessageBox.Show(this, error ?? "Configuration could not be saved.",
+                "AutoCamBrightness", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        catch (Exception ex) when (AtomicJsonFile.IsStorageError(ex))
+        {
+            MessageBox.Show(this, ex.Message, "AutoCamBrightness",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        return false;
+    }
+
+    private bool SaveGridToConfig(bool showToast)
     {
         if (_config.Mode == CalibrationMode.DirectSensorY)
         {
@@ -1199,7 +1215,7 @@ internal sealed class GuiForm : Form
             }
         }
 
-        _config.Save();
+        if (!SaveConfig()) return false;
         RefreshCalibrationGridFromConfig();
 
         if (showToast)
@@ -1209,11 +1225,12 @@ internal sealed class GuiForm : Form
                 $"Saved ({DateTime.Now:HH:mm:ss}) — Calibration curve written to config.json.",
                 $"Kaydedildi ({DateTime.Now:HH:mm:ss}) — Kalibrasyon eğrisi config.json dosyasına yazıldı.");
         }
+        return true;
     }
 
     private void AddOrUpdateCalibrationPoint()
     {
-        SaveGridToConfig(showToast: false);
+        if (!SaveGridToConfig(showToast: false)) return;
 
         double val = (double)_numCapturedValue.Value;
         int br = (int)_numPointBrightness.Value;
@@ -1258,7 +1275,7 @@ internal sealed class GuiForm : Form
             _numMaxBrightness.Value = br;
         }
 
-        _config.Save();
+        if (!SaveConfig()) return;
         RefreshCalibrationGridFromConfig();
 
         _lblCalibHint.ForeColor = Color.FromArgb(30, 130, 75);
@@ -1290,7 +1307,7 @@ internal sealed class GuiForm : Form
         {
             _config.LuxBrightnessCurve = new AppConfig().LuxBrightnessCurve;
         }
-        _config.Save();
+        if (!SaveConfig()) return;
         RefreshCalibrationGridFromConfig();
         _lblCalibHint.ForeColor = Color.FromArgb(30, 130, 75);
         _lblCalibHint.Text = I18n.T(
@@ -1315,7 +1332,7 @@ internal sealed class GuiForm : Form
         }
     }
 
-    private void SaveAdvancedSettings(bool applySchedule = true)
+    private bool SaveAdvancedSettings(bool applySchedule = true)
     {
         bool periodicChanged =
             _config.PeriodicEnabled != _chkPeriodicEnabled.Checked ||
@@ -1358,7 +1375,7 @@ internal sealed class GuiForm : Form
         _config.LuxCalibrationScaleK = (double)_numLuxScaleK.Value;
         _config.LuxCalibrationGamma = (double)_numLuxGamma.Value;
 
-        _config.Save();
+        if (!SaveConfig()) return false;
         string status = I18n.T($"Saved ({DateTime.Now:HH:mm:ss})", $"Kaydedildi ({DateTime.Now:HH:mm:ss})");
         _lblAdvStatus.ForeColor = Color.FromArgb(30, 130, 75);
 
@@ -1379,6 +1396,7 @@ internal sealed class GuiForm : Form
 
         _lblAdvStatus.Text = status;
         RefreshTaskStatusBadge();
+        return true;
     }
 
     private async Task CapturePointFromCameraAsync()
@@ -1390,8 +1408,8 @@ internal sealed class GuiForm : Form
 
         try
         {
-            SaveAdvancedSettings(applySchedule: false);
-            var cfgSnapshot = _config;
+            if (!SaveAdvancedSettings(applySchedule: false)) return;
+            var cfgSnapshot = _config.Snapshot();
             var res = await Task.Run(() =>
             {
                 bool ok = WebcamLightSensor.TryMeasure(cfgSnapshot, out var m, out string? err);
@@ -1455,7 +1473,7 @@ internal sealed class GuiForm : Form
 
         try
         {
-            var cfgSnapshot = _config;
+            var cfgSnapshot = _config.Snapshot();
             var result = await Task.Run(() => ExecuteMeasurementWithReading(cfgSnapshot, applyBrightness));
             if (result.Measurement is not null)
             {
@@ -1522,7 +1540,12 @@ internal sealed class GuiForm : Form
                 m);
         }
 
-        Program.RecordAppliedBrightness(applied);
+        if (!Program.RecordAppliedBrightness(applied, out string? stateError))
+        {
+            return (I18n.T("Brightness changed, but runtime state could not be saved.",
+                    "Parlaklık değişti, ancak çalışma durumu kaydedilemedi."),
+                $"{stateError}\n\n{details}", m);
+        }
         string appliedStr = I18n.IsTr ? $"%{applied}" : $"{applied}%";
         Program.WriteLogEntry(config, $"[OK] Trigger=gui-button | Mode={config.Mode} | EffectiveY={m.EffectiveY:F1} (~{m.EstimatedLux:F1} Lux) | Brightness: {cur}% -> {applied}% | Requested={target}% | Elapsed={m.ElapsedMs}ms");
         return (
@@ -1588,7 +1611,7 @@ internal sealed class GuiForm : Form
         if (!mainExists && !_config.FirstRunPromptShown)
         {
             _config.FirstRunPromptShown = true;
-            _config.Save();
+            if (!SaveConfig()) return;
 
             string promptMsg = I18n.T(
                 "Would you like to enable automatic brightness adjustment at Windows startup and when waking from sleep/hibernate?\n\n(No background process stays running — you can remove this anytime with one click.)",
@@ -1642,7 +1665,7 @@ internal sealed class GuiForm : Form
         UpdatePeriodicControlsEnabled();
         _suppressEvents = false;
 
-        _config.Save();
+        if (!SaveConfig()) return;
 
         bool okMain = true;
         string? err1 = null;

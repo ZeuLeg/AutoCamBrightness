@@ -106,43 +106,49 @@ public sealed class AppConfig
         DefaultIgnoreCondition = JsonIgnoreCondition.Never
     };
 
-    public static string AppDirectory =>
-        Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+    public static string AppDirectory => AppContext.BaseDirectory;
 
     public static string ConfigPath => Path.Combine(AppDirectory, "config.json");
 
+    private string? _revision;
+
     public static AppConfig LoadOrCreate()
     {
-        try
+        var loaded = AtomicJsonFile.Read<AppConfig>(ConfigPath, JsonOptions);
+        if (loaded is not null)
         {
-            if (File.Exists(ConfigPath))
-            {
-                string json = File.ReadAllText(ConfigPath);
-                var loaded = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
-                if (loaded is not null)
-                {
-                    loaded.Validate();
-                    return loaded;
-                }
-            }
-        }
-        catch
-        {
-            // Fall back to defaults if config is malformed
+            loaded.Value._revision = loaded.Revision;
+            loaded.Value.Validate();
+            return loaded.Value;
         }
 
         var def = new AppConfig();
         def.Validate();
-        def.Save();
-        return def;
+        if (def.TrySave(out string? error)) return def;
+        // Another process may have initialized the file while we waited.
+        loaded = AtomicJsonFile.Read<AppConfig>(ConfigPath, JsonOptions);
+        if (loaded is not null)
+        {
+            loaded.Value._revision = loaded.Revision;
+            loaded.Value.Validate();
+            return loaded.Value;
+        }
+        throw new IOException(error ?? "Cannot initialize configuration.");
     }
 
-    public void Save()
+    public bool TrySave(out string? error)
     {
         Validate();
-        string json = JsonSerializer.Serialize(this, JsonOptions);
-        File.WriteAllText(ConfigPath, json);
+        if (!AtomicJsonFile.TrySave(ConfigPath, this, _revision, out var revision, out error, JsonOptions))
+            return false;
+        _revision = revision;
+        return true;
     }
+
+    // Deep snapshot for background camera/brightness work; no disk writes.
+    public AppConfig Snapshot() =>
+        JsonSerializer.Deserialize<AppConfig>(JsonSerializer.Serialize(this, JsonOptions), JsonOptions)
+        ?? throw new InvalidOperationException("Cannot copy configuration.");
 
     public void Validate()
     {
@@ -151,6 +157,9 @@ public sealed class AppConfig
         {
             Language = "auto";
         }
+        if (!Enum.IsDefined(Mode)) throw new JsonException("Unknown calibration mode.");
+        if (SensorCurve?.Any(p => p is null) == true || LuxBrightnessCurve?.Any(p => p is null) == true)
+            throw new JsonException("Calibration curves must not contain null entries.");
         I18n.ApplyLanguageSetting(Language);
 
         WarmupFrames = Math.Clamp(WarmupFrames, 2, 40);

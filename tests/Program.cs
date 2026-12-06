@@ -325,6 +325,71 @@ Assert("Readback polling permits transient driver lag", () =>
     using var b = new FakeBrightness(20, [20, 40, 60]) { StaleReads = 2 };
     return BrightnessPolicy.TryApply(b, 60, false, out int applied, out _, _ => { }) && applied == 60;
 });
+bool InTempDirectory(Func<string, bool> test)
+{
+    string dir = Path.Combine(Path.GetTempPath(), "AutoCamBrightness-storage-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try { return test(Path.Combine(dir, "sample.json")); }
+    finally { Directory.Delete(dir, recursive: true); }
+}
+Assert("Atomic JSON create and replace round trip", () => InTempDirectory(path =>
+{
+    if (!AtomicJsonFile.TrySave(path, new TestDocument(1, "Türkçe"), null, out var rev, out _)) return false;
+    var first = AtomicJsonFile.Read<TestDocument>(path);
+    if (first?.Value != new TestDocument(1, "Türkçe") || first.Revision != rev) return false;
+    return AtomicJsonFile.TrySave(path, new TestDocument(2, "next"), rev, out var rev2, out _) &&
+        rev2 != rev && AtomicJsonFile.Read<TestDocument>(path)?.Value.Number == 2;
+}));
+Assert("Stale snapshot cannot overwrite a newer revision", () => InTempDirectory(path =>
+{
+    AtomicJsonFile.TrySave(path, new TestDocument(1, "old"), null, out var rev, out _);
+    AtomicJsonFile.TrySave(path, new TestDocument(2, "new"), rev, out _, out _);
+    return !AtomicJsonFile.TrySave(path, new TestDocument(3, "stale"), rev, out _, out _) &&
+        AtomicJsonFile.Read<TestDocument>(path)?.Value.Number == 2;
+}));
+Assert("Missing revision cannot overwrite an existing file", () => InTempDirectory(path =>
+{
+    AtomicJsonFile.TrySave(path, new TestDocument(1, "new"), null, out _, out _);
+    return !AtomicJsonFile.TrySave(path, new TestDocument(2, "stale"), null, out _, out _) &&
+        AtomicJsonFile.Read<TestDocument>(path)?.Value.Number == 1;
+}));
+Assert("Malformed file is never replaced by defaults", () => InTempDirectory(path =>
+{
+    File.WriteAllText(path, "{broken");
+    return !AtomicJsonFile.TrySave(path, new TestDocument(1, "default"), null, out _, out _) &&
+        File.ReadAllText(path) == "{broken";
+}));
+Assert("External edit invalidates the loaded revision", () => InTempDirectory(path =>
+{
+    AtomicJsonFile.TrySave(path, new TestDocument(1, "old"), null, out var rev, out _);
+    File.WriteAllText(path, "{\"Number\":8,\"Text\":\"external\"}");
+    return !AtomicJsonFile.TrySave(path, new TestDocument(2, "stale"), rev, out _, out _) &&
+        AtomicJsonFile.Read<TestDocument>(path)?.Value.Number == 8;
+}));
+Assert("Held sidecar lock blocks a competing save", () => InTempDirectory(path =>
+{
+    AtomicJsonFile.TrySave(path, new TestDocument(1, "old"), null, out var rev, out _);
+    using var held = new FileStream(path + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+    return !AtomicJsonFile.TrySave(path, new TestDocument(2, "locked"), rev, out _, out _) &&
+        AtomicJsonFile.Read<TestDocument>(path)?.Value.Number == 1;
+}));
+Assert("Competing writers with same revision have exactly one winner", () => InTempDirectory(path =>
+{
+    AtomicJsonFile.TrySave(path, new TestDocument(1, "old"), null, out var rev, out _);
+    int winners = 0;
+    Parallel.For(2, 12, n =>
+    {
+        if (AtomicJsonFile.TrySave(path, new TestDocument(n, "new"), rev, out _, out _))
+            Interlocked.Increment(ref winners);
+    });
+    return winners == 1 && AtomicJsonFile.Read<TestDocument>(path)?.Value.Number > 1 &&
+        Directory.GetFiles(Path.GetDirectoryName(path)!, "*.tmp").Length == 0;
+}));
+Assert("UTF8 BOM input remains readable", () => InTempDirectory(path =>
+{
+    File.WriteAllText(path, "{\"Number\":7,\"Text\":\"BOM\"}", new UTF8Encoding(true));
+    return AtomicJsonFile.Read<TestDocument>(path)?.Value.Number == 7;
+}));
 Console.WriteLine($"Reliability regression suite: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;
 
@@ -353,3 +418,5 @@ internal sealed class FakeBrightness(int current, int[] levels) : IBrightnessBac
     }
     public void Dispose() { }
 }
+
+internal sealed record TestDocument(int Number, string Text);

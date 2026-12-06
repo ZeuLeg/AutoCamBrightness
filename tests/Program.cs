@@ -453,6 +453,43 @@ Assert("Command deadline bounds stalled process", () =>
     return BoundedCommand.Run(CommandPeer("--test-command-slow"), 500, out _) == -1 &&
         clock.ElapsedMilliseconds < 3000;
 });
+Assert("Natural duration is direction dependent and bounded", () =>
+    BrightnessPolicy.Duration(70, 40, BrightnessTransitionMode.Natural) == 20000 &&
+    BrightnessPolicy.Duration(40, 70, BrightnessTransitionMode.Natural) == 13500 &&
+    BrightnessPolicy.Duration(50, 51, BrightnessTransitionMode.Natural) == 5000);
+Assert("Subtle duration stays bounded", () =>
+    BrightnessPolicy.Duration(0, 100, BrightnessTransitionMode.Subtle) == 30000);
+Assert("Natural plan monotonic and uses only supported levels", () =>
+{
+    int[] levels = [0, 20, 40, 60, 80, 100];
+    var steps = BrightnessPolicy.Plan(100, 20, levels, BrightnessTransitionMode.Natural);
+    return steps.Last().Level == 20 && steps.All(s => levels.Contains(s.Level)) &&
+        steps.Select(s => s.Level).SequenceEqual(steps.Select(s => s.Level).Distinct().OrderDescending()) &&
+        steps.Select(s => s.AtMs).SequenceEqual(steps.Select(s => s.AtMs).Order());
+});
+Assert("Natural plan uses fine steps on 101-level display", () =>
+{
+    var steps = BrightnessPolicy.Plan(56, 50, Enumerable.Range(0, 101).ToArray(), BrightnessTransitionMode.Natural);
+    return steps.Select(s => s.Level).SequenceEqual(new[] { 55, 54, 53, 52, 51, 50 }) && steps.Last().AtMs <= 5000;
+});
+Assert("Manual intervention before first natural step prevents write", () =>
+{
+    using var b = new FakeBrightness(56, Enumerable.Range(0, 101).ToArray());
+    return !BrightnessPolicy.TryApply(b, 50, BrightnessTransitionMode.Natural, out _, out _, _ => b.ExternalChange(57))
+        && b.Writes.Count == 0;
+});
+Assert("Manual intervention between natural steps stops remaining writes", () =>
+{
+    using var b = new FakeBrightness(56, Enumerable.Range(0, 101).ToArray());
+    return !BrightnessPolicy.TryApply(b, 50, BrightnessTransitionMode.Natural, out _, out _, _ =>
+    { if (b.Writes.Count > 0) b.ExternalChange(57); }) && b.Writes.Count == 1;
+});
+Assert("Stale initial brightness prevents automatic write", () =>
+{
+    using var b = new FakeBrightness(56, Enumerable.Range(0, 101).ToArray());
+    return !BrightnessPolicy.TryApply(b, 50, BrightnessTransitionMode.Natural, out _, out _, _ => { },
+        expectedInitial: 55) && b.Writes.Count == 0;
+});
 Console.WriteLine($"Reliability regression suite: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;
 
@@ -466,6 +503,7 @@ internal sealed class FakeBrightness(int current, int[] levels) : IBrightnessBac
     internal int StaleReads { get; set; }
     private int _value = current;
     private int _pending = current;
+    internal void ExternalChange(int level) => _value = _pending = level;
     public bool TryRead(out BrightnessSnapshot? snapshot, out string? error)
     {
         if (Writes.Count > 0 && !IgnoreWrites && StaleReads-- <= 0) _value = _pending;

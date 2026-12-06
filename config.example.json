@@ -16,6 +16,7 @@
   "MaxBrightness": 100,
   "MinChangeThreshold": 2,
   "SmoothTransition": true,
+  "TransitionMode": 2,
   "WakeDelayMs": 1200,
   "CooldownSeconds": 12,
   "EnableLogging": true,

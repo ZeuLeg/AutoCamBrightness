@@ -35,6 +35,8 @@ Configuration and runtime-state files use a same-directory flushed temporary fil
 
 Smooth transitions verify each supported intermediate level before issuing the next write, and stop if any step cannot be verified. GUI brightness sliders coalesce rapid changes and perform writes off the UI thread, without overlapping measurements. A failed write is reported, not blindly retried.
 
+Automatic brightness uses Natural by default: a smoothstep curve targeting 5–20 seconds (dimming slower than brightening), or Subtle for 15–30 seconds. Fast retains short verified steps, Instant writes once. Advanced Settings exposes all four modes; old SmoothTransition=false remains instant. Hardware levels and driver latency limit smoothness. Natural/Subtle check for external brightness changes before each write and stop rather than overriding the new value; an in-flight native write cannot be cancelled with certainty. Manual GUI sliders remain instant. Brightness operations run in a separate worker with a 5 s read, 10 s instant/fast, or 40 s gradual caller deadline. No subsequent write is started after expiry, but an already submitted native call may complete late. Scheduler client commands have a 5 s limit; a timed-out task mutation must be checked before retrying. Newly registered tasks allow up to two minutes to include wake delay, measurement and gradual transitions.
+
 Run the hardware-independent regression suite with `dotnet run --project tests/AutoCamBrightness.Tests.csproj -c Release`.
 
 ### Requirements

@@ -21,9 +21,14 @@ jobs:
       - name: Set up .NET 10
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: 10.0.x
-      - name: Record build environment
-        run: dotnet --info
+          global-json-file: global.json
+      - name: Verify SDK and record build environment
+        shell: pwsh
+        run: |
+          $expected = (Get-Content global.json -Raw | ConvertFrom-Json).sdk.version
+          $actual = (dotnet --version).Trim()
+          if ($actual -ne $expected) { throw "Expected SDK $expected, got $actual" }
+          dotnet --info
       - name: Build
         run: dotnet build AutoCamBrightness.csproj --configuration Release
       - name: Publish standalone Windows x64 candidate

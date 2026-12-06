@@ -228,3 +228,90 @@ jobs:
           Get-Item $msix,$upload | Select-Object Name,Length
           Get-FileHash $msix,$upload -Algorithm SHA256
           Write-Host 'Unsigned test package validation OK; no signing, install or publication.'
+      - name: Verify signed MSIX installation on disposable Windows runner
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'AutoCamBrightness-msix-ci'
+          $msix = Join-Path $out 'AutoCamBrightness_1.0.3.0_x64.msix'
+          $signed = Join-Path $out 'AutoCamBrightness_test_signed.msix'
+          Copy-Item -LiteralPath $msix -Destination $signed
+          $identity = 'ZeuLeg.AutoCamBrightness.Test'
+          $alias = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\AutoCamBrightness.exe'
+          if (Get-AppxPackage -Name $identity) { throw 'Unexpected existing test package' }
+          if (Test-Path -LiteralPath $alias) { throw 'Unexpected pre-existing execution alias' }
+          $signTool = Get-ChildItem "$([Environment]::GetEnvironmentVariable('ProgramFiles(x86)'))\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$signTool) { throw 'SignTool missing' }
+          $cert = $null
+          $trusted = $false
+          try {
+            # Ephemeral signing key and trust are confined to the disposable hosted runner.
+            # Never export the private key, sign a release package, or publish this package.
+            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=AutoCamBrightness Test' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddDays(1)
+            $cer = Join-Path $out 'test-only.cer'
+            Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+            Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
+            $trusted = $true
+            & $signTool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint /s My $signed
+            if ($LASTEXITCODE -ne 0) { throw 'Test signing failed' }
+            Add-AppxPackage -Path $signed -ErrorAction Stop
+            $pkg = Get-AppxPackage -Name $identity -ErrorAction Stop
+            if (!$pkg -or $pkg.Status -ne 'Ok' -or $pkg.Version -ne '1.0.3.0') { throw 'Installed identity verification failed' }
+            Write-Host "Package installed: $($pkg.PackageFullName)"
+            $exe = Join-Path $pkg.InstallLocation 'AutoCamBrightness.exe'
+            if (!(Test-Path -LiteralPath $exe)) { throw 'Installed executable missing' }
+            if (!(Test-Path -LiteralPath $alias)) { throw 'Execution alias missing' }
+            function Invoke-Installed([string]$path, [string[]]$arguments) {
+              $psi = [Diagnostics.ProcessStartInfo]::new($path)
+              foreach ($a in $arguments) { $psi.ArgumentList.Add($a) }
+              $psi.UseShellExecute = $false
+              $psi.RedirectStandardOutput = $true
+              $psi.RedirectStandardError = $true
+              $p = [Diagnostics.Process]::Start($psi)
+              try {
+                $o = $p.StandardOutput.ReadToEndAsync()
+                $e = $p.StandardError.ReadToEndAsync()
+                if (!$p.WaitForExit(20000)) { throw "Installed invocation timeout: $path" }
+                if ($p.ExitCode -ne 0) { throw "Installed invocation failed: $($p.ExitCode) $($o.Result) $($e.Result)" }
+                return $o.Result
+              } finally { $p.Dispose() }
+            }
+            $help = Invoke-Installed $alias @('--help','--lang','en')
+            if ($help -notmatch 'AutoCamBrightness' -or $help -notmatch '--power-status') { throw 'Alias invocation did not return application help' }
+            $status = Invoke-Installed $alias @('--task-status','--lang','en')
+            if ($status -notmatch 'AutoCamBrightness: Missing;' -or $status -notmatch 'AutoCamBrightness-Periodic: Missing;') { throw "Unexpected task state: $status" }
+            # Read-only camera enumeration via the installed app's worker IPC.
+            $psi = [Diagnostics.ProcessStartInfo]::new($alias)
+            $psi.ArgumentList.Add('--camera-worker')
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $p = [Diagnostics.Process]::Start($psi)
+            try {
+              $request = @{ Operation='list'; Deadline=[Environment]::TickCount64+8000; Config=$null; Language='en' } | ConvertTo-Json -Compress
+              $p.StandardInput.WriteLine($request)
+              $p.StandardInput.Close()
+              $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+              if (!$p.WaitForExit(12000)) { throw 'Packaged worker IPC timed out' }
+              if ($p.ExitCode -ne 0) { throw "Packaged worker failed: $($e.Result)" }
+              $reply = $o.Result | ConvertFrom-Json
+              if (!$reply.Ok -or $null -eq $reply.Cameras) { throw 'Invalid packaged worker reply' }
+            } finally { $p.Dispose() }
+            Write-Host 'Installed MSIX alias, CLI and camera enumeration IPC verified'
+          } finally {
+            try {
+              $pkg = Get-AppxPackage -Name $identity
+              if ($pkg) { Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop }
+              if (Get-AppxPackage -Name $identity) { throw 'Test package removal not verified' }
+              if (Test-Path -LiteralPath $alias) { throw 'Alias cleanup not verified' }
+              Write-Host 'Test MSIX and alias removed'
+            } finally {
+              if ($cert) {
+                $thumb = $cert.Thumbprint
+                if ($trusted) { Remove-Item -LiteralPath "Cert:\LocalMachine\TrustedPeople\$thumb" -ErrorAction Stop }
+                Remove-Item -LiteralPath "Cert:\CurrentUser\My\$thumb" -DeleteKey -ErrorAction Stop
+                Write-Host 'Test certificate and private key removed'
+              }
+            }
+          }
+

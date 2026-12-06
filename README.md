@@ -79,7 +79,9 @@ Most Windows laptops ship without a dedicated hardware Ambient Light Sensor (ALS
 A `config.json` file is automatically generated next to `AutoCamBrightness.exe` on first run (see [`config.example.json`](config.example.json) for a documented template). All settings can also be edited directly from the **Manual Calibration** and **Advanced Settings** tabs.
 
 ### License
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE). See the [Privacy Policy](PRIVACY.md): camera frames are never saved or transmitted, and the app has no network access.
+
+Microsoft Store (MSIX) packaging files live in [`packaging/`](packaging) (`build-msix.ps1`).
 
 ---
 
@@ -133,4 +135,4 @@ Arka planda sürekli çalışan, görev çubuğunda veya sistem tepsisinde (tray
    ```
 
 ### Lisans
-[MIT Lisansı](LICENSE) altında sunulmuştur.
+[MIT Lisansı](LICENSE) altında sunulmuştur. [Gizlilik Politikası](PRIVACY.md): kamera görüntüleri asla kaydedilmez veya gönderilmez, uygulama internete bağlanmaz.

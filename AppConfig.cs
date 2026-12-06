@@ -106,8 +106,7 @@ public sealed class AppConfig
         DefaultIgnoreCondition = JsonIgnoreCondition.Never
     };
 
-    public static string AppDirectory =>
-        Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+    public static string AppDirectory => PackageHelper.DataDirectory;
 
     public static string ConfigPath => Path.Combine(AppDirectory, "config.json");
 

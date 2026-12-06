@@ -16,7 +16,9 @@ public static class TaskSchedulerHelper
     private static string Esc(string s) => SecurityElement.Escape(s) ?? s;
 
     private static string ExePath =>
-        Environment.ProcessPath ?? Path.Combine(AppConfig.AppDirectory, "AutoCamBrightness.exe");
+        PackageHelper.IsPackaged
+            ? PackageHelper.AliasExePath
+            : (Environment.ProcessPath ?? Path.Combine(AppConfig.AppDirectory, "AutoCamBrightness.exe"));
 
     public static bool TaskExists(string name) => RunSchtasks($"/Query /TN \"{name}\"", out _) == 0;
 
@@ -89,7 +91,9 @@ public static class TaskSchedulerHelper
         try
         {
             string exe = ExePath;
-            string workDir = Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory;
+            string workDir = PackageHelper.IsPackaged
+            ? PackageHelper.DataDirectory
+            : (Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory);
             string programsDir = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
             string fileName = I18n.IsTr
                 ? "Parlaklığı Otomatik Ayarla (Anlık).lnk"
@@ -150,7 +154,9 @@ public static class TaskSchedulerHelper
     {
         string sid = WindowsIdentity.GetCurrent().User!.Value;
         string exe = ExePath;
-        string workDir = Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory;
+        string workDir = PackageHelper.IsPackaged
+            ? PackageHelper.DataDirectory
+            : (Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory);
         string battery = disallowOnBattery ? "true" : "false";
 
         return $"""

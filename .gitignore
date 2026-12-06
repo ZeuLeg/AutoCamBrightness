@@ -3,6 +3,7 @@
 [Oo]bj/
 [Dd]ist/
 [Pp]ublish/
+msix-out/
 
 # IDE & OS files
 .vs/

@@ -3,6 +3,7 @@
 [Oo]bj/
 [Dd]ist/
 [Pp]ublish/
+msix-out/
 
 # IDE & OS files
 .vs/
@@ -23,3 +24,9 @@ last_run.stamp
 *.lnk
 config.json
 state.json
+
+# Atomic persistence sidecars
+config.json.lock
+state.json.lock
+config.json.*.tmp
+state.json.*.tmp

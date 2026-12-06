@@ -63,7 +63,15 @@ public sealed class AppConfig
     public int MinBrightness { get; set; } = 10;
     public int MaxBrightness { get; set; } = 100;
     public int MinChangeThreshold { get; set; } = 2;
+    public BatteryBrightnessMode BatteryMode { get; set; } = BatteryBrightnessMode.Eco;
+    public int BatteryMaxBrightness { get; set; } = 40;
+    public EnergySaverBrightnessMode EnergySaverMode { get; set; } = EnergySaverBrightnessMode.Pause;
+    internal PowerDecision DecidePower(PowerSnapshot power) =>
+        PowerPolicy.Decide(power, BatteryMode, BatteryMaxBrightness, EnergySaverMode);
     public bool SmoothTransition { get; set; } = true;
+    public BrightnessTransitionMode TransitionMode { get; set; } = BrightnessTransitionMode.Natural;
+    [JsonIgnore]
+    public BrightnessTransitionMode EffectiveTransitionMode => SmoothTransition ? TransitionMode : BrightnessTransitionMode.Instant;
     public int WakeDelayMs { get; set; } = 1200;
     public int CooldownSeconds { get; set; } = 12;
     public bool EnableLogging { get; set; } = true;
@@ -106,43 +114,49 @@ public sealed class AppConfig
         DefaultIgnoreCondition = JsonIgnoreCondition.Never
     };
 
-    public static string AppDirectory =>
-        Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+    public static string AppDirectory => PackageHelper.DataDirectory;
 
     public static string ConfigPath => Path.Combine(AppDirectory, "config.json");
 
+    private string? _revision;
+
     public static AppConfig LoadOrCreate()
     {
-        try
+        var loaded = AtomicJsonFile.Read<AppConfig>(ConfigPath, JsonOptions);
+        if (loaded is not null)
         {
-            if (File.Exists(ConfigPath))
-            {
-                string json = File.ReadAllText(ConfigPath);
-                var loaded = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
-                if (loaded is not null)
-                {
-                    loaded.Validate();
-                    return loaded;
-                }
-            }
-        }
-        catch
-        {
-            // Fall back to defaults if config is malformed
+            loaded.Value._revision = loaded.Revision;
+            loaded.Value.Validate();
+            return loaded.Value;
         }
 
         var def = new AppConfig();
         def.Validate();
-        def.Save();
-        return def;
+        if (def.TrySave(out string? error)) return def;
+        // Another process may have initialized the file while we waited.
+        loaded = AtomicJsonFile.Read<AppConfig>(ConfigPath, JsonOptions);
+        if (loaded is not null)
+        {
+            loaded.Value._revision = loaded.Revision;
+            loaded.Value.Validate();
+            return loaded.Value;
+        }
+        throw new IOException(error ?? "Cannot initialize configuration.");
     }
 
-    public void Save()
+    public bool TrySave(out string? error)
     {
         Validate();
-        string json = JsonSerializer.Serialize(this, JsonOptions);
-        File.WriteAllText(ConfigPath, json);
+        if (!AtomicJsonFile.TrySave(ConfigPath, this, _revision, out var revision, out error, JsonOptions))
+            return false;
+        _revision = revision;
+        return true;
     }
+
+    // Deep snapshot for background camera/brightness work; no disk writes.
+    public AppConfig Snapshot() =>
+        JsonSerializer.Deserialize<AppConfig>(JsonSerializer.Serialize(this, JsonOptions), JsonOptions)
+        ?? throw new InvalidOperationException("Cannot copy configuration.");
 
     public void Validate()
     {
@@ -151,6 +165,9 @@ public sealed class AppConfig
         {
             Language = "auto";
         }
+        if (!Enum.IsDefined(Mode)) throw new JsonException("Unknown calibration mode.");
+        if (SensorCurve?.Any(p => p is null) == true || LuxBrightnessCurve?.Any(p => p is null) == true)
+            throw new JsonException("Calibration curves must not contain null entries.");
         I18n.ApplyLanguageSetting(Language);
 
         WarmupFrames = Math.Clamp(WarmupFrames, 2, 40);
@@ -159,9 +176,13 @@ public sealed class AppConfig
         FixedExposureLog2Sec = Math.Clamp(FixedExposureLog2Sec, -11, -1);
         PeripheryWeightPercent = Math.Clamp(PeripheryWeightPercent, 0, 100);
 
+        if (!Enum.IsDefined(TransitionMode)) throw new JsonException("Unknown brightness transition mode.");
         MinBrightness = Math.Clamp(MinBrightness, 0, 100);
         MaxBrightness = Math.Clamp(MaxBrightness, MinBrightness, 100);
         MinChangeThreshold = Math.Clamp(MinChangeThreshold, 0, 25);
+        if (!Enum.IsDefined(BatteryMode) || !Enum.IsDefined(EnergySaverMode))
+            throw new JsonException("Unknown power management mode.");
+        BatteryMaxBrightness = Math.Clamp(BatteryMaxBrightness, 1, 100);
         WakeDelayMs = Math.Clamp(WakeDelayMs, 0, 15000);
         CooldownSeconds = Math.Clamp(CooldownSeconds, 0, 300);
         PeriodicIntervalMinutes = Math.Clamp(PeriodicIntervalMinutes, 1, 240);

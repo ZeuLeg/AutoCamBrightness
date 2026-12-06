@@ -11,6 +11,9 @@ internal sealed class GuiForm : Form
     private readonly AppConfig _config;
     private bool _busy;
     private bool _suppressEvents;
+    private readonly System.Windows.Forms.Timer _brightnessDebounce = new() { Interval = 180 };
+    private (int Value, bool Preview)? _pendingBrightness;
+    private bool _brightnessWriting;
 
     // Top bar (Language selector)
     private Label _lblAppHeader = null!;
@@ -88,7 +91,11 @@ internal sealed class GuiForm : Form
     private NumericUpDown _numMaxBrightness = null!;
     private Label _lblMinThreshold = null!;
     private NumericUpDown _numMinThreshold = null!;
-    private CheckBox _chkSmooth = null!;
+    private ComboBox _cmbTransition = null!;
+    private ComboBox _cmbBatteryMode = null!, _cmbSaverMode = null!;
+    private NumericUpDown _numBatteryCeiling = null!;
+    private Label _lblBatteryMode = null!, _lblSaverMode = null!, _lblBatteryCeiling = null!;
+    private Label _lblTransition = null!;
     private Label _lblWakeDelay = null!;
     private NumericUpDown _numWakeDelay = null!;
     private Label _lblCooldown = null!;
@@ -154,6 +161,17 @@ internal sealed class GuiForm : Form
         ApplyLocalization();
         RefreshCurrentScreenBrightnessSlider();
         Shown += OnFormFirstShown;
+        _brightnessDebounce.Tick += async (_, _) => await FlushBrightnessRequestAsync();
+        FormClosing += (_, e) =>
+        {
+            if (_busy || _brightnessWriting || _pendingBrightness is not null)
+            {
+                e.Cancel = true;
+                _lblHeadline.Text = I18n.T("Waiting for the brightness request to finish.",
+                    "Parlaklık isteğinin tamamlanması bekleniyor.");
+            }
+        };
+        FormClosed += (_, _) => _brightnessDebounce.Dispose();
     }
 
     private Panel BuildTopHeaderBar()
@@ -202,7 +220,7 @@ internal sealed class GuiForm : Form
                 _ => "auto"
             };
             I18n.ApplyLanguageSetting(_config.Language);
-            _config.Save();
+            if (!SaveConfig()) return;
             ApplyLocalization();
         };
 
@@ -319,9 +337,7 @@ internal sealed class GuiForm : Form
         _trkLiveBrightness.Scroll += (_, _) =>
         {
             if (_suppressEvents) return;
-            int val = _trkLiveBrightness.Value;
-            _lblLiveBrightnessVal.Text = I18n.IsTr ? $"%{val}" : $"{val}%";
-            BrightnessController.TrySetBrightness(val, null, smooth: false, out _);
+            QueueBrightness(_trkLiveBrightness.Value, preview: false);
         };
 
         sliderPanel.Controls.Add(_trkLiveBrightness, 0, 0);
@@ -496,7 +512,7 @@ internal sealed class GuiForm : Form
             _config.Mode = _cmbCalibMode.SelectedIndex == 0
                 ? CalibrationMode.DirectSensorY
                 : CalibrationMode.EstimatedLux;
-            _config.Save();
+            if (!SaveConfig()) return;
             RefreshCalibrationGridFromConfig();
         };
         modeBar.Controls.Add(_lblCalibModeCaption);
@@ -592,10 +608,7 @@ internal sealed class GuiForm : Form
         _trkPointBrightness.Scroll += (_, _) =>
         {
             _numPointBrightness.Value = _trkPointBrightness.Value;
-            if (_chkLivePreviewOnDrag.Checked && !_suppressEvents)
-            {
-                BrightnessController.TrySetBrightness(_trkPointBrightness.Value, null, smooth: false, out _);
-            }
+            // ValueChanged handles live preview once, not twice per slider event.
         };
 
         _numPointBrightness.ValueChanged += (_, _) =>
@@ -607,7 +620,17 @@ internal sealed class GuiForm : Form
             }
             if (_chkLivePreviewOnDrag.Checked && !_suppressEvents)
             {
-                BrightnessController.TrySetBrightness(v, null, smooth: false, out _);
+                QueueBrightness(v, preview: true);
+            }
+        };
+
+        _chkLivePreviewOnDrag.CheckedChanged += (_, _) =>
+        {
+            if (!_chkLivePreviewOnDrag.Checked && _pendingBrightness is { Preview: true })
+            {
+                _pendingBrightness = null;
+                _brightnessDebounce.Stop();
+                UpdateBrightnessControlAvailability();
             }
         };
 
@@ -831,8 +854,17 @@ internal sealed class GuiForm : Form
         _numMinThreshold = new NumericUpDown { Minimum = 0, Maximum = 25, Value = 2 };
         _lblMinThreshold = AddRow(_numMinThreshold);
 
-        _chkSmooth = new CheckBox();
-        AddCheckRow(_chkSmooth);
+        _cmbTransition = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        _lblTransition = AddRow(_cmbTransition);
+
+        _cmbBatteryMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        _lblBatteryMode = AddRow(_cmbBatteryMode);
+        _numBatteryCeiling = new NumericUpDown { Minimum = 1, Maximum = 100, Value = 40 };
+        _lblBatteryCeiling = AddRow(_numBatteryCeiling);
+        _cmbSaverMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        _lblSaverMode = AddRow(_cmbSaverMode);
+        _cmbBatteryMode.SelectedIndexChanged += (_, _) =>
+            _numBatteryCeiling.Enabled = _cmbBatteryMode.SelectedIndex == (int)BatteryBrightnessMode.Eco;
 
         _numWakeDelay = new NumericUpDown { Minimum = 0, Maximum = 15000, Increment = 100, Value = 1200 };
         _lblWakeDelay = AddRow(_numWakeDelay);
@@ -1031,7 +1063,28 @@ internal sealed class GuiForm : Form
             _lblMinThreshold.Text = I18n.T(
                 "Minimum Change Threshold (% — ignore smaller changes):",
                 "Minimum Değişim Eşiği (% — Fark bundan küçükse dokunma):");
-            _chkSmooth.Text = I18n.T("Smooth brightness transition", "Parlaklığı yumuşak (kademeli) geçişle değiştir");
+            _lblTransition.Text = I18n.T("Brightness transition:", "Parlaklık geçişi:");
+            int transitionIndex = _cmbTransition.SelectedIndex >= 0 ? _cmbTransition.SelectedIndex : (int)_config.EffectiveTransitionMode;
+            _cmbTransition.Items.Clear();
+            _cmbTransition.Items.AddRange(I18n.IsTr
+                ? new object[] { "Anında", "Hızlı", "Doğal (5–20 sn)", "Çok yavaş (15–30 sn)" }
+                : new object[] { "Instant", "Fast", "Natural (5–20 s)", "Subtle (15–30 s)" });
+            _cmbTransition.SelectedIndex = Math.Clamp(transitionIndex, 0, 3);
+            _lblBatteryMode.Text = I18n.T("On battery power:", "Pil kullanırken:");
+            _lblBatteryCeiling.Text = I18n.T("Battery maximum brightness (%):", "Pilde maksimum parlaklık (%):");
+            _lblSaverMode.Text = I18n.T("Windows Energy Saver:", "Windows Enerji Tasarrufu:");
+            int batteryIndex = _cmbBatteryMode.SelectedIndex < 0 ? (int)_config.BatteryMode : _cmbBatteryMode.SelectedIndex;
+            int saverIndex = _cmbSaverMode.SelectedIndex < 0 ? (int)_config.EnergySaverMode : _cmbSaverMode.SelectedIndex;
+            _cmbBatteryMode.Items.Clear();
+            _cmbBatteryMode.Items.AddRange(I18n.IsTr
+                ? new object[] { "Normal", "Enerji tasarruflu", "Otomatik ayarlamayı durdur" }
+                : new object[] { "Normal", "Energy-efficient", "Pause automatic adjustment" });
+            _cmbSaverMode.Items.Clear();
+            _cmbSaverMode.Items.AddRange(I18n.IsTr
+                ? new object[] { "Otomatik ayarlamayı durdur", "Yalnızca azalt", "Normal" }
+                : new object[] { "Pause automatic adjustment", "Dim only", "Normal" });
+            _cmbBatteryMode.SelectedIndex = Math.Clamp(batteryIndex, 0, 2);
+            _cmbSaverMode.SelectedIndex = Math.Clamp(saverIndex, 0, 2);
             _lblWakeDelay.Text = I18n.T("Startup / Wake Delay (ms):", "Açılış / Uykudan Uyanış Gecikmesi (ms):");
             _lblCooldown.Text = I18n.T("Auto-Trigger Cooldown (sec):", "Otomatik Tetikleme Cooldown Süresi (sn):");
 
@@ -1081,7 +1134,10 @@ internal sealed class GuiForm : Form
             _numMinBrightness.Value = Math.Clamp(_config.MinBrightness, 0, 100);
             _numMaxBrightness.Value = Math.Clamp(_config.MaxBrightness, 0, 100);
             _numMinThreshold.Value = Math.Clamp(_config.MinChangeThreshold, 0, 25);
-            _chkSmooth.Checked = _config.SmoothTransition;
+            if (_cmbTransition.Items.Count > 0) _cmbTransition.SelectedIndex = (int)_config.EffectiveTransitionMode;
+            if (_cmbBatteryMode.Items.Count > 0) _cmbBatteryMode.SelectedIndex = (int)_config.BatteryMode;
+            if (_cmbSaverMode.Items.Count > 0) _cmbSaverMode.SelectedIndex = (int)_config.EnergySaverMode;
+            _numBatteryCeiling.Value = _config.BatteryMaxBrightness;
             _numWakeDelay.Value = Math.Clamp(_config.WakeDelayMs, 0, 15000);
             _numCooldown.Value = Math.Clamp(_config.CooldownSeconds, 0, 300);
             _chkPeriodicEnabled.Checked = _config.PeriodicEnabled;
@@ -1089,7 +1145,7 @@ internal sealed class GuiForm : Form
             _chkQuickPeriodic.Checked = _config.PeriodicEnabled;
             _numQuickMinutes.Value = Math.Clamp(_config.PeriodicIntervalMinutes, 1, 240);
             _numQuickMinutes.Enabled = _config.PeriodicEnabled;
-            _chkQuickStartupWake.Checked = TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.MainTaskName);
+            // Scheduler state is refreshed separately.
             _chkPeriodicPauseBattery.Checked = _config.PeriodicPauseOnBattery;
             _numIdleSkip.Value = Math.Clamp(_config.PeriodicSkipWhenIdleMinutes, 0, 240);
             _chkRespectOverride.Checked = _config.RespectManualOverride;
@@ -1141,7 +1197,23 @@ internal sealed class GuiForm : Form
         _pnlCurveChart?.Invalidate();
     }
 
-    private void SaveGridToConfig(bool showToast)
+    private bool SaveConfig()
+    {
+        try
+        {
+            if (_config.TrySave(out string? error)) return true;
+            MessageBox.Show(this, error ?? "Configuration could not be saved.",
+                "AutoCamBrightness", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        catch (Exception ex) when (AtomicJsonFile.IsStorageError(ex))
+        {
+            MessageBox.Show(this, ex.Message, "AutoCamBrightness",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        return false;
+    }
+
+    private bool SaveGridToConfig(bool showToast)
     {
         if (_config.Mode == CalibrationMode.DirectSensorY)
         {
@@ -1187,7 +1259,7 @@ internal sealed class GuiForm : Form
             }
         }
 
-        _config.Save();
+        if (!SaveConfig()) return false;
         RefreshCalibrationGridFromConfig();
 
         if (showToast)
@@ -1197,11 +1269,12 @@ internal sealed class GuiForm : Form
                 $"Saved ({DateTime.Now:HH:mm:ss}) — Calibration curve written to config.json.",
                 $"Kaydedildi ({DateTime.Now:HH:mm:ss}) — Kalibrasyon eğrisi config.json dosyasına yazıldı.");
         }
+        return true;
     }
 
     private void AddOrUpdateCalibrationPoint()
     {
-        SaveGridToConfig(showToast: false);
+        if (!SaveGridToConfig(showToast: false)) return;
 
         double val = (double)_numCapturedValue.Value;
         int br = (int)_numPointBrightness.Value;
@@ -1246,7 +1319,7 @@ internal sealed class GuiForm : Form
             _numMaxBrightness.Value = br;
         }
 
-        _config.Save();
+        if (!SaveConfig()) return;
         RefreshCalibrationGridFromConfig();
 
         _lblCalibHint.ForeColor = Color.FromArgb(30, 130, 75);
@@ -1278,7 +1351,7 @@ internal sealed class GuiForm : Form
         {
             _config.LuxBrightnessCurve = new AppConfig().LuxBrightnessCurve;
         }
-        _config.Save();
+        if (!SaveConfig()) return;
         RefreshCalibrationGridFromConfig();
         _lblCalibHint.ForeColor = Color.FromArgb(30, 130, 75);
         _lblCalibHint.Text = I18n.T(
@@ -1303,7 +1376,7 @@ internal sealed class GuiForm : Form
         }
     }
 
-    private void SaveAdvancedSettings(bool applySchedule = true)
+    private bool SaveAdvancedSettings(bool applySchedule = true)
     {
         bool periodicChanged =
             _config.PeriodicEnabled != _chkPeriodicEnabled.Checked ||
@@ -1340,17 +1413,21 @@ internal sealed class GuiForm : Form
         _config.MinBrightness = minB;
         _config.MaxBrightness = maxB;
         _config.MinChangeThreshold = (int)_numMinThreshold.Value;
-        _config.SmoothTransition = _chkSmooth.Checked;
+        _config.TransitionMode = (BrightnessTransitionMode)Math.Clamp(_cmbTransition.SelectedIndex, 0, 3);
+        _config.SmoothTransition = _config.TransitionMode != BrightnessTransitionMode.Instant;
+        _config.BatteryMode = (BatteryBrightnessMode)Math.Clamp(_cmbBatteryMode.SelectedIndex, 0, 2);
+        _config.BatteryMaxBrightness = (int)_numBatteryCeiling.Value;
+        _config.EnergySaverMode = (EnergySaverBrightnessMode)Math.Clamp(_cmbSaverMode.SelectedIndex, 0, 2);
         _config.WakeDelayMs = (int)_numWakeDelay.Value;
         _config.CooldownSeconds = (int)_numCooldown.Value;
         _config.LuxCalibrationScaleK = (double)_numLuxScaleK.Value;
         _config.LuxCalibrationGamma = (double)_numLuxGamma.Value;
 
-        _config.Save();
+        if (!SaveConfig()) return false;
         string status = I18n.T($"Saved ({DateTime.Now:HH:mm:ss})", $"Kaydedildi ({DateTime.Now:HH:mm:ss})");
         _lblAdvStatus.ForeColor = Color.FromArgb(30, 130, 75);
 
-        if (applySchedule && (periodicChanged || (_config.PeriodicEnabled && !TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.PeriodicTaskName))))
+        if (applySchedule && periodicChanged)
         {
             if (TaskSchedulerHelper.ApplyPeriodicTask(_config, out string? taskErr))
             {
@@ -1367,19 +1444,113 @@ internal sealed class GuiForm : Form
 
         _lblAdvStatus.Text = status;
         RefreshTaskStatusBadge();
+        return true;
+    }
+
+    // A single UI-thread queue coalesces slider events. Only the newest pending
+    // value is applied after any in-flight write finishes.
+    private void QueueBrightness(int value, bool preview)
+    {
+        if (_busy || _suppressEvents) return;
+        _pendingBrightness = (value, preview);
+        if (preview)
+            _lblCalibHint.Text = I18n.T("Preview pending...", "Önizleme bekliyor...");
+        else
+            _lblLiveBrightnessVal.Text = "...";
+        _brightnessDebounce.Stop();
+        if (!_brightnessWriting) _brightnessDebounce.Start();
+        UpdateBrightnessControlAvailability();
+    }
+
+    private void UpdateBrightnessControlAvailability()
+    {
+        bool canMeasure = !_busy && !_brightnessWriting && _pendingBrightness is null;
+        _btnAutoAdjust.Enabled = canMeasure;
+        _btnMeasureOnly.Enabled = canMeasure;
+        _btnCaptureCurrentLight.Enabled = canMeasure;
+        _trkLiveBrightness.Enabled = !_busy;
+        _trkPointBrightness.Enabled = !_busy;
+        _numPointBrightness.Enabled = !_busy;
+    }
+
+    private async Task FlushBrightnessRequestAsync()
+    {
+        _brightnessDebounce.Stop();
+        if (_brightnessWriting || _busy || _pendingBrightness is not { } request) return;
+        _pendingBrightness = null;
+        _brightnessWriting = true;
+        UpdateBrightnessControlAvailability();
+        try
+        {
+            int pause = _config.RespectManualOverride ? _config.ManualOverridePauseMinutes : 0;
+            var result = await Task.Run(() =>
+            {
+                if (CameraMeasurementGate.TryAcquire(out var lease, CameraMeasurementGate.OperationMutexName) != CameraGateStatus.Acquired)
+                    return (ok: false, applied: -1, error: (string?)"Another adjustment is active.", stateError: (string?)null);
+                using (lease)
+                {
+                    bool ok = BrightnessController.TrySetBrightness(request.Value, null, false,
+                        out int applied, out string? error);
+                    string? stateError = null;
+                    if (ok && !Program.RecordAppliedBrightness(applied, out stateError, pause))
+                        stateError ??= "Manual pause could not be saved.";
+                    return (ok, applied, error, stateError);
+                }
+            });
+            if (_pendingBrightness is not null || IsDisposed) return;
+            if (result.ok)
+            {
+                bool previous = _suppressEvents;
+                _suppressEvents = true;
+                try
+                {
+                    _trkLiveBrightness.Value = Math.Clamp(result.applied, 0, 100);
+                    _lblLiveBrightnessVal.Text = I18n.IsTr ? $"%{result.applied}" : $"{result.applied}%";
+                }
+                finally { _suppressEvents = previous; }
+                if (request.Preview)
+                    _lblCalibHint.Text = I18n.T($"Preview brightness: {result.applied}%", $"Önizleme parlaklığı: %{result.applied}");
+                if (result.stateError is not null)
+                {
+                    _lblHeadline.Text = I18n.T("Brightness changed, but manual pause could not be saved.",
+                        "Parlaklık değişti, ancak manuel duraklatma kaydedilemedi.");
+                    _lblMetrics.Text = result.stateError;
+                }
+            }
+            else
+            {
+                _lblLiveBrightnessVal.Text = "--%";
+                string message = result.error ?? I18n.T("Brightness not verified.", "Parlaklık doğrulanamadı.");
+                if (request.Preview) _lblCalibHint.Text = message;
+                else
+                {
+                    _lblHeadline.Text = I18n.T("Brightness could not be verified.", "Parlaklık doğrulanamadı.");
+                    _lblMetrics.Text = message;
+                }
+            }
+        }
+        finally
+        {
+            _brightnessWriting = false;
+            if (!IsDisposed)
+            {
+                UpdateBrightnessControlAvailability();
+                if (_pendingBrightness is not null) _brightnessDebounce.Start();
+            }
+        }
     }
 
     private async Task CapturePointFromCameraAsync()
     {
-        if (_busy) return;
+        if (_busy || _brightnessWriting || _pendingBrightness is not null) return;
         _busy = true;
-        _btnCaptureCurrentLight.Enabled = false;
+        UpdateBrightnessControlAvailability();
         _btnCaptureCurrentLight.Text = I18n.T("Measuring...", "Ölçülüyor...");
 
         try
         {
-            SaveAdvancedSettings(applySchedule: false);
-            var cfgSnapshot = _config;
+            if (!SaveAdvancedSettings(applySchedule: false)) return;
+            var cfgSnapshot = _config.Snapshot();
             var res = await Task.Run(() =>
             {
                 bool ok = WebcamLightSensor.TryMeasure(cfgSnapshot, out var m, out string? err);
@@ -1428,22 +1599,21 @@ internal sealed class GuiForm : Form
         finally
         {
             _btnCaptureCurrentLight.Text = I18n.T("1. Measure Current Light", "1. Şu Anki Işığı Ölç");
-            _btnCaptureCurrentLight.Enabled = true;
             _busy = false;
+            UpdateBrightnessControlAvailability();
         }
     }
 
     private async Task RunActionAsync(bool applyBrightness)
     {
-        if (_busy) return;
+        if (_busy || _brightnessWriting || _pendingBrightness is not null) return;
         _busy = true;
-        _btnAutoAdjust.Enabled = false;
-        _btnMeasureOnly.Enabled = false;
+        UpdateBrightnessControlAvailability();
         _lblHeadline.Text = I18n.T("Measuring ambient light via webcam...", "Webcam ile ortam ışığı ölçülüyor...");
 
         try
         {
-            var cfgSnapshot = _config;
+            var cfgSnapshot = _config.Snapshot();
             var result = await Task.Run(() => ExecuteMeasurementWithReading(cfgSnapshot, applyBrightness));
             if (result.Measurement is not null)
             {
@@ -1457,14 +1627,29 @@ internal sealed class GuiForm : Form
         }
         finally
         {
-            _btnAutoAdjust.Enabled = true;
-            _btnMeasureOnly.Enabled = true;
             _busy = false;
+            UpdateBrightnessControlAvailability();
         }
     }
 
     private static (string Headline, string Details, LightMeasurement? Measurement) ExecuteMeasurementWithReading(AppConfig config, bool applyBrightness)
     {
+        if (CameraMeasurementGate.TryAcquire(out var operation, CameraMeasurementGate.OperationMutexName) != CameraGateStatus.Acquired)
+            return (I18n.T("Another adjustment is active.", "Başka bir ayarlama çalışıyor."), "", null);
+        using var operationLease = operation;
+        var power = PowerPolicy.Read();
+        var decision = config.DecidePower(power);
+        if (applyBrightness && !decision.Allowed)
+            return (I18n.T("Automatic adjustment paused by power policy.", "Güç politikası otomatik ayarlamayı durdurdu."), decision.Reason, null);
+        int beforeCapture = -1;
+        if (applyBrightness)
+        {
+            try { _ = RunState.Load(); }
+            catch (Exception ex) when (AtomicJsonFile.IsStorageError(ex))
+            { return (I18n.T("Runtime state unavailable.", "Çalışma durumu okunamadı."), ex.Message, null); }
+            if (!BrightnessController.TryGetBrightness(out beforeCapture, out _))
+                return (I18n.T("Cannot read brightness before measurement.", "Ölçüm öncesi parlaklık okunamadı."), "", null);
+        }
         if (!WebcamLightSensor.TryMeasure(config, out var m, out string? camErr) || m is null)
         {
             return (
@@ -1502,7 +1687,12 @@ internal sealed class GuiForm : Form
                 m);
         }
 
-        if (!BrightnessController.TrySetBrightness(target, gotCur ? cur : null, config.SmoothTransition, out string? setErr))
+        var constraint = decision.Constraint(power, gotCur ? cur : null);
+        if (!gotCur || beforeCapture != cur || constraint is null || !PowerPolicy.IsUnchanged(constraint, PowerPolicy.Read()))
+            return (I18n.T("Automatic adjustment cancelled.", "Otomatik ayarlama iptal edildi."),
+                I18n.T("Power or brightness status is unavailable or changed.", "Güç veya parlaklık durumu okunamadı ya da değişti."), m);
+        target = Math.Min(target, constraint.Ceiling);
+        if (!BrightnessController.TrySetAutomaticBrightness(target, cur, config.EffectiveTransitionMode, constraint, out int applied, out string? setErr))
         {
             return (
                 I18n.T("Error: Failed to apply screen brightness.", "Hata: Parlaklık uygulanamadı."),
@@ -1510,12 +1700,18 @@ internal sealed class GuiForm : Form
                 m);
         }
 
-        Program.RecordAppliedBrightness(target);
-        Program.WriteLogEntry(config, $"[OK] Trigger=gui-button | Mode={config.Mode} | EffectiveY={m.EffectiveY:F1} (~{m.EstimatedLux:F1} Lux) | Brightness: {cur}% -> {target}% | Elapsed={m.ElapsedMs}ms");
+        if (!Program.RecordAppliedBrightness(applied, out string? stateError))
+        {
+            return (I18n.T("Brightness changed, but runtime state could not be saved.",
+                    "Parlaklık değişti, ancak çalışma durumu kaydedilemedi."),
+                $"{stateError}\n\n{details}", m);
+        }
+        string appliedStr = I18n.IsTr ? $"%{applied}" : $"{applied}%";
+        Program.WriteLogEntry(config, $"[OK] Trigger=gui-button | Mode={config.Mode} | EffectiveY={m.EffectiveY:F1} (~{m.EstimatedLux:F1} Lux) | Brightness: {cur}% -> {applied}% | Requested={target}% | Elapsed={m.ElapsedMs}ms");
         return (
             I18n.T(
-                $"Screen Brightness Adjusted: {fromStr} → {toStr}",
-                $"Ekran Parlaklığı {fromStr} → {toStr} Olarak Ayarlandı"),
+                $"Screen Brightness Verified: {fromStr} → {appliedStr}",
+                $"Ekran Parlaklığı {fromStr} → {appliedStr} Olarak Doğrulandı"),
             details,
             m);
     }
@@ -1523,50 +1719,61 @@ internal sealed class GuiForm : Form
     private void PopulateCameraDropdown()
     {
         _cmbCamera.Items.Clear();
-        _cmbCamera.Items.Add(I18n.T("Auto (Built-in RGB Camera)", "Otomatik (Dahili RGB Kamera)"));
+        _cmbCamera.Items.Add(I18n.T("Auto (Physical Camera)", "Otomatik (Fiziksel Kamera)"));
 
         var cams = WebcamLightSensor.ListCameraNames();
-        if (!string.IsNullOrWhiteSpace(_config.CameraNameFilter) &&
-            !cams.Contains(_config.CameraNameFilter, StringComparer.OrdinalIgnoreCase))
-        {
-            cams.Insert(0, _config.CameraNameFilter);
-        }
-
         int selectedIdx = 0;
-        for (int i = 0; i < cams.Count; i++)
+        if (!string.IsNullOrWhiteSpace(_config.CameraNameFilter))
         {
-            _cmbCamera.Items.Add(cams[i]);
-            if (!string.IsNullOrWhiteSpace(_config.CameraNameFilter) &&
-                cams[i].Contains(_config.CameraNameFilter, StringComparison.OrdinalIgnoreCase))
+            string filter = _config.CameraNameFilter.Trim();
+            int exact = cams.FindIndex(c => c.Equals(filter, StringComparison.OrdinalIgnoreCase));
+            if (exact >= 0)
             {
-                selectedIdx = i + 1;
+                selectedIdx = exact + 1;
+            }
+            else
+            {
+                var partial = cams.Select((name, index) => (name, index))
+                    .Where(c => c.name.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (partial.Length == 1)
+                    selectedIdx = partial[0].index + 1;
+                else
+                {
+                    // Preserve an unavailable/ambiguous explicit preference instead
+                    // of silently replacing it with an unrelated camera.
+                    cams.Insert(0, filter);
+                    selectedIdx = 1;
+                }
             }
         }
+        foreach (string name in cams) _cmbCamera.Items.Add(name);
         _cmbCamera.SelectedIndex = selectedIdx;
     }
 
     private void OnFormFirstShown(object? sender, EventArgs e)
     {
-        bool mainExists = TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.MainTaskName);
-
-        // If user moved the exe to a different folder after installing the task, auto-heal the registered path
-        if (mainExists && !TaskSchedulerHelper.IsTaskPointingToCurrentExe(TaskSchedulerHelper.MainTaskName))
+        var mainStatus = TaskSchedulerHelper.QueryTask(TaskSchedulerHelper.MainTaskName);
+        if (mainStatus.Presence == TaskPresence.Unknown)
         {
-            if (TaskSchedulerHelper.InstallMainTask(out _))
-            {
-                TaskSchedulerHelper.ApplyPeriodicTask(_config, out _);
-                RefreshTaskStatusBadge();
-                _lblHeadline.Text = I18n.T(
-                    "Auto-updated scheduled task path to match new executable location.",
-                    "Uygulama taşındığı için otomatik görev yolu yeni konuma güncellendi.");
-            }
+            _lblHeadline.Text = I18n.T("Task status unknown; automatic registration skipped.", "Görev durumu bilinmiyor; otomatik kurulum atlandı.");
+            return;
+        }
+        bool mainExists = mainStatus.Exists;
+
+        // Opening a portable build or another checkout must not silently
+        // redirect a task installed by an existing copy.
+        if (mainExists && !TaskSchedulerHelper.PointsToCurrentExe(TaskSchedulerHelper.MainTaskName, mainStatus))
+        {
+            _lblHeadline.Text = I18n.T(
+                "A scheduled task points to another executable. Apply scheduling settings explicitly to update it.",
+                "Zamanlanmış görev başka bir uygulama konumunu kullanıyor. Güncellemek için zamanlama ayarlarını açıkça uygula.");
             return;
         }
 
         if (!mainExists && !_config.FirstRunPromptShown)
         {
             _config.FirstRunPromptShown = true;
-            _config.Save();
+            if (!SaveConfig()) return;
 
             string promptMsg = I18n.T(
                 "Would you like to enable automatic brightness adjustment at Windows startup and when waking from sleep/hibernate?\n\n(No background process stays running — you can remove this anytime with one click.)",
@@ -1589,23 +1796,26 @@ internal sealed class GuiForm : Form
 
     private void RefreshTaskStatusBadge()
     {
-        bool mainOn = TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.MainTaskName);
-        bool perOn = TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.PeriodicTaskName);
-
+        var main = TaskSchedulerHelper.QueryTask(TaskSchedulerHelper.MainTaskName);
+        var periodic = TaskSchedulerHelper.QueryTask(TaskSchedulerHelper.PeriodicTaskName);
+        bool known = main.Presence != TaskPresence.Unknown && periodic.Presence != TaskPresence.Unknown;
         bool prevSuppress = _suppressEvents;
         _suppressEvents = true;
-        _chkQuickStartupWake.Checked = mainOn;
+        if (main.Presence != TaskPresence.Unknown)
+            _chkQuickStartupWake.Checked = main.Presence == TaskPresence.Enabled;
         _suppressEvents = prevSuppress;
-
-        _lblTaskBadge.ForeColor = (mainOn || perOn) ? Color.FromArgb(26, 125, 70) : Color.FromArgb(160, 95, 20);
-        string mainTxt = mainOn
-            ? I18n.T("Startup/Wake: Active", "Açılış/Uyku: Aktif")
-            : I18n.T("Startup/Wake: Off", "Açılış/Uyku: Kapalı");
-        string perTxt = perOn
-            ? I18n.T($"Periodic: Every {_config.PeriodicIntervalMinutes} min", $"Periyodik: Her {_config.PeriodicIntervalMinutes} dk'da bir")
-            : I18n.T("Periodic: Off", "Periyodik: Kapalı");
-
-        _lblTaskBadge.Text = $"{mainTxt}   |   {perTxt}";
+        _btnApplySchedule.Enabled = known;
+        _lblTaskBadge.ForeColor = known && (main.Presence == TaskPresence.Enabled || periodic.Presence == TaskPresence.Enabled)
+            ? Color.FromArgb(26, 125, 70) : Color.FromArgb(160, 95, 20);
+        string Format(TaskQueryResult result) => result.Presence switch
+        {
+            TaskPresence.Missing => I18n.T("Off", "Kapalı"),
+            TaskPresence.Disabled => I18n.T("Disabled", "Devre dışı"),
+            TaskPresence.Enabled => I18n.T("Registered", "Tanımlı"),
+            _ => I18n.T("Unknown", "Bilinmiyor")
+        };
+        _lblTaskBadge.Text = I18n.T("Startup/Wake: ", "Açılış/Uyku: ") + Format(main) +
+            "   |   " + I18n.T("Periodic: ", "Periyodik: ") + Format(periodic);
     }
 
     private void ApplyQuickScheduleSettings()
@@ -1620,7 +1830,7 @@ internal sealed class GuiForm : Form
         UpdatePeriodicControlsEnabled();
         _suppressEvents = false;
 
-        _config.Save();
+        if (!SaveConfig()) return;
 
         bool okMain = true;
         string? err1 = null;
@@ -1628,12 +1838,13 @@ internal sealed class GuiForm : Form
         {
             okMain = TaskSchedulerHelper.InstallMainTask(out err1);
         }
-        else if (TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.MainTaskName))
+        else
         {
             okMain = TaskSchedulerHelper.DeleteTask(TaskSchedulerHelper.MainTaskName, out err1);
         }
 
-        bool okPer = TaskSchedulerHelper.ApplyPeriodicTask(_config, out string? err2);
+        string? err2 = null;
+        bool okPer = okMain && TaskSchedulerHelper.ApplyPeriodicTask(_config, out err2);
         RefreshTaskStatusBadge();
 
         if (okMain && okPer)
@@ -1653,7 +1864,8 @@ internal sealed class GuiForm : Form
     private void InstallTasksFromGui()
     {
         bool okMain = TaskSchedulerHelper.InstallMainTask(out string? err1);
-        bool okPer = TaskSchedulerHelper.ApplyPeriodicTask(_config, out string? err2);
+        string? err2 = null;
+        bool okPer = okMain && TaskSchedulerHelper.ApplyPeriodicTask(_config, out err2);
         RefreshTaskStatusBadge();
 
         if (okMain && okPer)

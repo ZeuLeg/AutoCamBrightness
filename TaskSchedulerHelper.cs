@@ -16,23 +16,26 @@ public static class TaskSchedulerHelper
     private static string Esc(string s) => SecurityElement.Escape(s) ?? s;
 
     private static string ExePath =>
-        Environment.ProcessPath ?? Path.Combine(AppConfig.AppDirectory, "AutoCamBrightness.exe");
+        PackageHelper.IsPackaged ? PackageHelper.AliasExePath :
+            Path.Combine(AppContext.BaseDirectory, "AutoCamBrightness.exe");
 
-    public static bool TaskExists(string name) => RunSchtasks($"/Query /TN \"{name}\"", out _) == 0;
-
-    public static bool IsTaskPointingToCurrentExe(string name)
+    private static bool HasLaunchTarget(out string? error)
     {
-        if (RunSchtasks($"/Query /TN \"{name}\" /XML", out string xml) != 0 || string.IsNullOrWhiteSpace(xml))
-        {
-            return false;
-        }
-        string expected = Esc(ExePath);
-        return xml.Contains($"<Command>{expected}</Command>", StringComparison.OrdinalIgnoreCase) ||
-               xml.Contains($"<Command>\"{expected}\"</Command>", StringComparison.OrdinalIgnoreCase);
+        if (File.Exists(ExePath)) { error = null; return true; }
+        error = "Application executable or execution alias is unavailable. Launch the published app and enable its alias before registering tasks.";
+        return false;
     }
+
+    internal static TaskQueryResult QueryTask(string name) => TaskQueryWorker.Query(name);
+
+    private static string TaskArguments(string name) => name == MainTaskName ? "--auto" : "--periodic";
+
+    internal static bool PointsToCurrentExe(string name, TaskQueryResult status) =>
+        status.Matches(ExePath, TaskArguments(name));
 
     public static bool InstallMainTask(out string? error)
     {
+        if (!HasLaunchTarget(out error)) return false;
         string user = Esc(WindowsIdentity.GetCurrent().Name);
         string Evt(string provider, int id) =>
             "<EventTrigger><Enabled>true</Enabled><Subscription>" +
@@ -58,9 +61,10 @@ public static class TaskSchedulerHelper
         error = null;
         if (!cfg.PeriodicEnabled)
         {
-            return !TaskExists(PeriodicTaskName) || DeleteTask(PeriodicTaskName, out error);
+            return DeleteTask(PeriodicTaskName, out error);
         }
 
+        if (!HasLaunchTarget(out error)) return false;
         string start = DateTime.Now.AddMinutes(1).ToString("yyyy-MM-dd'T'HH:mm:ss");
         string triggers =
             "<TimeTrigger>" +
@@ -77,19 +81,26 @@ public static class TaskSchedulerHelper
 
     public static bool DeleteTask(string name, out string? error)
     {
+        var before = QueryTask(name);
+        if (before.Presence == TaskPresence.Missing) { error = null; return true; }
+        if (!before.Exists) { error = before.Error ?? "Task status unknown."; return false; }
         int code = RunSchtasks($"/Delete /TN \"{name}\" /F", out string output);
-        error = code == 0 ? null : output.Trim();
-        return code == 0;
+        if (code != 0) { error = output.Trim(); return false; }
+        var after = QueryTask(name);
+        error = after.Presence == TaskPresence.Missing ? null : after.Error ?? "Task removal not verified.";
+        return error is null;
     }
 
     public static bool CreateHotkeyShortcut(string hotkey, out string? shortcutPath, out string? error)
     {
         shortcutPath = null;
-        error = null;
+        if (!HasLaunchTarget(out error)) return false;
         try
         {
             string exe = ExePath;
-            string workDir = Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory;
+            string workDir = PackageHelper.IsPackaged
+            ? PackageHelper.DataDirectory
+            : (Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory);
             string programsDir = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
             string fileName = I18n.IsTr
                 ? "Parlaklığı Otomatik Ayarla (Anlık).lnk"
@@ -127,13 +138,23 @@ public static class TaskSchedulerHelper
 
     private static bool CreateTask(string name, string xml, out string? error)
     {
+        var before = QueryTask(name);
+        if (before.Presence == TaskPresence.Unknown)
+        {
+            error = before.Error ?? "Task status unknown.";
+            return false;
+        }
         string tmp = Path.Combine(Path.GetTempPath(), $"{name}-{Guid.NewGuid():N}.xml");
         try
         {
             File.WriteAllText(tmp, xml, Encoding.Unicode);
             int code = RunSchtasks($"/Create /TN \"{name}\" /XML \"{tmp}\" /F", out string output);
-            error = code == 0 ? null : output.Trim();
-            return code == 0;
+            if (code != 0) { error = output.Trim(); return false; }
+            var after = QueryTask(name);
+            if (after.Presence == TaskPresence.Enabled && PointsToCurrentExe(name, after))
+            { error = null; return true; }
+            error = after.Error ?? "Task registration not verified.";
+            return false;
         }
         catch (Exception ex)
         {
@@ -150,7 +171,9 @@ public static class TaskSchedulerHelper
     {
         string sid = WindowsIdentity.GetCurrent().User!.Value;
         string exe = ExePath;
-        string workDir = Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory;
+        string workDir = PackageHelper.IsPackaged
+            ? PackageHelper.DataDirectory
+            : (Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory);
         string battery = disallowOnBattery ? "true" : "false";
 
         return $"""
@@ -178,7 +201,7 @@ public static class TaskSchedulerHelper
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT1M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
   <Actions Context="Author">
@@ -192,28 +215,7 @@ public static class TaskSchedulerHelper
 """;
     }
 
-    private static int RunSchtasks(string args, out string output)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo("schtasks.exe", args)
-            {
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using var p = Process.Start(psi)!;
-            string stdout = p.StandardOutput.ReadToEnd();
-            string stderr = p.StandardError.ReadToEnd();
-            p.WaitForExit(15000);
-            output = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
-            return p.ExitCode;
-        }
-        catch (Exception ex)
-        {
-            output = ex.Message;
-            return -1;
-        }
-    }
+    private static int RunSchtasks(string args, out string output) =>
+        BoundedCommand.Run(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), args),
+            5000, out output);
 }

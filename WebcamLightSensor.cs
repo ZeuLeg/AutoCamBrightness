@@ -15,7 +15,8 @@ public sealed record LightMeasurement(
     double TemporalNoise,
     double DarkPixelRatio,
     double EstimatedLux,
-    long ElapsedMs
+    long ElapsedMs,
+    int RestoredCameraControls = 0
 );
 
 public static unsafe class WebcamLightSensor
@@ -35,6 +36,8 @@ public static unsafe class WebcamLightSensor
     private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE = new("c60ac5fe-252a-478f-a0ef-bc8fa5f7cad3");
     private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID = new("8ac3587a-4ae7-42d8-99e0-0a6013eef90f");
     private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME = new("60d0e559-52f8-4fa2-bbce-acdb34a8ec01");
+    private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_HW_SOURCE = new("de7046ba-54d6-4487-a2a4-ec7c0d1bd163");
+    private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK = new("58f0aad8-22bf-4f8a-bb3d-d2c4978c6e2f");
     private static readonly Guid MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = new("fb394f3d-ccf1-42ee-bbb3-f9b845d5681d");
 
     private static readonly Guid MF_MT_MAJOR_TYPE = new("48eba18e-f8c9-4687-bf11-0a74c9f96a8f");
@@ -69,7 +72,16 @@ public static unsafe class WebcamLightSensor
     [DllImport("mfreadwrite.dll", ExactSpelling = true)]
     private static extern int MFCreateSourceReaderFromMediaSource(IntPtr pMediaSource, IntPtr pAttributes, out IntPtr ppSourceReader);
 
-    public static List<string> ListCameraNames()
+    public static List<string> ListCameraNames() => CameraWorker.ListNames();
+
+    internal static List<string> ListCameraNamesInWorker(CameraDeadline deadline)
+    {
+        deadline.ThrowIfExpired();
+        if (CameraMeasurementGate.TryAcquire(out var lease) != CameraGateStatus.Acquired) return [];
+        using (lease) return EnumerateCameraNames(deadline);
+    }
+
+    private static List<string> EnumerateCameraNames(CameraDeadline deadline)
     {
         var names = new List<string>();
         if (MFStartup(MF_VERSION, MFSTARTUP_LITE) < 0)
@@ -91,6 +103,7 @@ public static unsafe class WebcamLightSensor
                 var devices = (IntPtr*)ppDevices;
                 for (int i = 0; i < (int)count; i++)
                 {
+                    deadline.ThrowIfExpired();
                     string? name = GetFriendlyName(devices[i]);
                     if (!string.IsNullOrWhiteSpace(name) && !names.Contains(name, StringComparer.OrdinalIgnoreCase))
                     {
@@ -120,29 +133,61 @@ public static unsafe class WebcamLightSensor
 
     public static bool TryMeasure(AppConfig config, out LightMeasurement? measurement, out string? error)
     {
-        measurement = null;
-        error = null;
-
-        for (int attempt = 0; attempt < 3; attempt++)
-        {
-            if (TryMeasureOnce(config, out measurement, out error))
-            {
-                return true;
-            }
-
-            if (attempt < 2)
-            {
-                Thread.Sleep(700);
-            }
-        }
-
-        return false;
+        var result = CameraWorker.Measure(config);
+        measurement = result.Ok ? result.Measurement : null;
+        error = result.Error;
+        return result.Ok && measurement is not null;
     }
 
-    private static bool TryMeasureOnce(AppConfig config, out LightMeasurement? measurement, out string? error)
+    internal static bool TryMeasureInWorker(AppConfig config, CameraDeadline deadline,
+        out LightMeasurement? measurement, out string? error)
     {
         measurement = null;
         error = null;
+
+        deadline.ThrowIfExpired();
+        CameraGateStatus gateStatus = CameraMeasurementGate.TryAcquire(out var lease);
+        if (gateStatus != CameraGateStatus.Acquired)
+        {
+            error = gateStatus switch
+            {
+                CameraGateStatus.Busy => I18n.T(
+                    "Another AutoCamBrightness measurement is in progress; skipped.",
+                    "Başka bir AutoCamBrightness ölçümü sürüyor; atlandı."),
+                CameraGateStatus.Abandoned => I18n.T(
+                    "Previous measurement ended unexpectedly. Check camera settings before retrying.",
+                    "Önceki ölçüm beklenmedik biçimde sonlandı. Tekrar denemeden kamera ayarlarını kontrol edin."),
+                _ => I18n.T("Could not acquire the camera measurement lock.",
+                    "Kamera ölçüm kilidi alınamadı.")
+            };
+            return false;
+        }
+
+        using (lease)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                deadline.ThrowIfExpired();
+                bool measured = TryMeasureOnce(config, deadline, out measurement, out error, out bool restoreFailed);
+                if (restoreFailed)
+                {
+                    measurement = null;
+                    return false; // Never retry with uncertain camera state.
+                }
+                deadline.ThrowIfExpired();
+                if (measured) return true;
+                if (attempt < 2) Thread.Sleep(700);
+            }
+            return false;
+        }
+    }
+
+    private static bool TryMeasureOnce(AppConfig config, CameraDeadline deadline, out LightMeasurement? measurement,
+        out string? error, out bool restoreFailed)
+    {
+        measurement = null;
+        error = null;
+        restoreFailed = false;
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         int hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
@@ -161,18 +206,12 @@ public static unsafe class WebcamLightSensor
         IntPtr pCamControl = IntPtr.Zero;
         IntPtr pProcAmp = IntPtr.Zero;
 
-        bool changedExposure = false;
-        int origExpVal = 0, origExpFlags = Flags_Auto;
-        bool changedGain = false;
-        int origGainVal = 0, origGainFlags = Flags_Auto;
-        bool changedBacklight = false;
-        int origBacklightVal = 0, origBacklightFlags = Flags_Auto;
-        bool changedWhiteBalance = false;
-        int origWbVal = 0, origWbFlags = Flags_Auto;
+        var controls = new CameraControlTransaction();
         int selectedIndex = -1;
 
         try
         {
+            deadline.ThrowIfExpired();
             hr = MFCreateAttributes(out pEnumAttr, 1);
             if (hr < 0)
             {
@@ -187,6 +226,7 @@ public static unsafe class WebcamLightSensor
                 return false;
             }
 
+            deadline.ThrowIfExpired();
             hr = MFEnumDeviceSources(pEnumAttr, out ppDevices, out deviceCount);
             if (hr < 0 || deviceCount == 0 || ppDevices == IntPtr.Zero)
             {
@@ -194,45 +234,44 @@ public static unsafe class WebcamLightSensor
                 return false;
             }
 
-            string selectedName = "Integrated Webcam";
             var devices = (IntPtr*)ppDevices;
-
-            for (int pass = 0; pass < 2 && selectedIndex < 0; pass++)
+            var cameras = new List<CameraCandidate>();
+            for (int i = 0; i < (int)deviceCount; i++)
             {
-                for (int i = 0; i < (int)deviceCount; i++)
-                {
-                    string name = GetFriendlyName(devices[i]) ?? $"Camera #{i}";
-
-                    if (!string.IsNullOrWhiteSpace(config.CameraNameFilter))
-                    {
-                        if (name.Contains(config.CameraNameFilter, StringComparison.OrdinalIgnoreCase))
-                        {
-                            selectedIndex = i;
-                            selectedName = name;
-                            break;
-                        }
-                        continue;
-                    }
-
-                    if (pass == 0 && IsLikelyIrOrVirtualCamera(name))
-                    {
-                        continue;
-                    }
-
-                    selectedIndex = i;
-                    selectedName = name;
-                    break;
-                }
+                deadline.ThrowIfExpired();
+                string name = GetFriendlyName(devices[i]) ?? $"Camera #{i}";
+                bool? hardware = AttrGetUINT32(devices[i], MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_HW_SOURCE,
+                    out uint hw) >= 0 ? hw != 0 : null;
+                string? symbolicLink = GetAttributeString(devices[i], MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK);
+                string? enumerator = CameraDeviceMetadata.GetEnumerator(symbolicLink);
+                cameras.Add(new CameraCandidate(i, name, hardware, enumerator));
             }
 
-            if (selectedIndex < 0)
+            var selection = CameraSelection.Select(cameras, config.CameraNameFilter);
+            if (selection.Camera is null)
             {
-                error = I18n.T(
-                    $"No camera matched filter ('{config.CameraNameFilter}').",
-                    $"Filtreyle eşleşen kamera bulunamadı ('{config.CameraNameFilter}').");
+                error = selection.Status switch
+                {
+                    CameraSelectionStatus.FilterNotFound => I18n.T(
+                        $"No camera matched filter ('{config.CameraNameFilter}').",
+                        $"Filtreyle eşleşen kamera bulunamadı ('{config.CameraNameFilter}')."),
+                    CameraSelectionStatus.AmbiguousFilter => I18n.T(
+                        "Multiple cameras match the selected name. Choose a unique camera name in Advanced Settings.",
+                        "Birden fazla kamera seçilen adla eşleşiyor. Gelişmiş Ayarlar'da benzersiz bir kamera adı seçin."),
+                    CameraSelectionStatus.MultipleAutomaticCameras => I18n.T(
+                        "Multiple physical cameras found. Select a camera explicitly in Advanced Settings.",
+                        "Birden fazla fiziksel kamera bulundu. Gelişmiş Ayarlar'da kamerayı açıkça seçin."),
+                    _ => I18n.T(
+                        "No suitable physical camera could be identified safely. Select a camera explicitly in Advanced Settings.",
+                        "Uygun fiziksel kamera güvenle belirlenemedi. Gelişmiş Ayarlar'da kamerayı açıkça seçin.")
+                };
                 return false;
             }
 
+            selectedIndex = selection.Camera.Index;
+            string selectedName = selection.Camera.Name;
+
+            deadline.ThrowIfExpired();
             hr = ActivateMediaSource(devices[selectedIndex], out pMediaSource);
             if (hr < 0 || pMediaSource == IntPtr.Zero)
             {
@@ -257,6 +296,7 @@ public static unsafe class WebcamLightSensor
                 AttrSetUINT32(pReaderAttr, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
             }
 
+            deadline.ThrowIfExpired();
             hr = MFCreateSourceReaderFromMediaSource(pMediaSource, pReaderAttr, out pSourceReader);
             if (hr < 0 || pSourceReader == IntPtr.Zero)
             {
@@ -264,77 +304,53 @@ public static unsafe class WebcamLightSensor
                 return false;
             }
 
+            deadline.ThrowIfExpired();
             ConfigureOptimalVideoFormat(pSourceReader, out int width, out int height, out Guid activeSubtype);
+            deadline.ThrowIfExpired();
             if (width <= 0 || height <= 0)
             {
                 error = I18n.T("Could not read webcam video resolution.", "Kamera görüntü çözünürlüğü okunamadı.");
                 return false;
             }
 
-            // Query camera hardware exposure & gain controls
+            // Capture all available original controls before the first Set.
+            // Drivers can couple exposure, gain, white balance and backlight.
             bool usedManualExposure = false;
             int? reportedExposure = null;
+            deadline.ThrowIfExpired();
+            ReaderGetService(pSourceReader, IID_IAMCameraControl, out pCamControl);
+            deadline.ThrowIfExpired();
+            ReaderGetService(pSourceReader, IID_IAMVideoProcAmp, out pProcAmp);
 
-            if (ReaderGetService(pSourceReader, IID_IAMCameraControl, out pCamControl) >= 0 && pCamControl != IntPtr.Zero)
+            bool canExposure = PrepareControl(controls, deadline, pCamControl, CameraControl_Exposure,
+                "Exposure", config.FixedExposureLog2Sec, out int targetExp);
+            bool canGain = PrepareControl(controls, deadline, pProcAmp, VideoProcAmp_Gain,
+                "Gain", null, out int targetGain);
+            bool canBacklight = PrepareControl(controls, deadline, pProcAmp, VideoProcAmp_BacklightCompensation,
+                "Backlight", 0, out int targetBacklight);
+            bool canWhiteBalance = PrepareControl(controls, deadline, pProcAmp, VideoProcAmp_WhiteBalance,
+                "White balance", null, out int targetWhiteBalance);
+            if (pCamControl != IntPtr.Zero && ControlGet(pCamControl, CameraControl_Exposure, out int exp, out _) >= 0)
+                reportedExposure = exp;
+
+            bool Apply(string name, int value) =>
+                controls.ApplyCaptured(name, new CameraControlState(value, Flags_Manual), deadline.ThrowIfExpired)
+                    == CameraControlApplyStatus.Applied;
+
+            if (config.UseFixedExposureIfSupported && canExposure)
             {
-                if (ControlGet(pCamControl, CameraControl_Exposure, out origExpVal, out origExpFlags) >= 0)
-                {
-                    reportedExposure = origExpVal;
-                }
-
-                if (config.UseFixedExposureIfSupported &&
-                    ControlGetRange(pCamControl, CameraControl_Exposure, out int expMin, out int expMax, out _, out _, out int expCaps) >= 0 &&
-                    (expCaps & Flags_Manual) != 0)
-                {
-                    int targetExp = Math.Clamp(config.FixedExposureLog2Sec, expMin, expMax);
-                    if (ControlSet(pCamControl, CameraControl_Exposure, targetExp, Flags_Manual) >= 0)
-                    {
-                        changedExposure = true;
-                        usedManualExposure = true;
-                        reportedExposure = targetExp;
-                    }
-                }
+                if (!Apply("Exposure", targetExp)) { error = ControlApplyError("Exposure"); return false; }
+                usedManualExposure = true;
+                reportedExposure = targetExp;
             }
-
-            if (ReaderGetService(pSourceReader, IID_IAMVideoProcAmp, out pProcAmp) >= 0 &&
-                pProcAmp != IntPtr.Zero)
+            if (usedManualExposure && canGain && !Apply("Gain", targetGain))
+            { error = ControlApplyError("Gain"); return false; }
+            if (config.LockBacklightAndWhiteBalance)
             {
-                if (usedManualExposure &&
-                    ControlGet(pProcAmp, VideoProcAmp_Gain, out origGainVal, out origGainFlags) >= 0 &&
-                    ControlGetRange(pProcAmp, VideoProcAmp_Gain, out int gainMin, out int gainMax, out _, out int gainDef, out int gainCaps) >= 0 &&
-                    (gainCaps & Flags_Manual) != 0)
-                {
-                    int targetGain = Math.Clamp(gainDef, gainMin, gainMax);
-                    if (ControlSet(pProcAmp, VideoProcAmp_Gain, targetGain, Flags_Manual) >= 0)
-                    {
-                        changedGain = true;
-                    }
-                }
-
-                if (config.LockBacklightAndWhiteBalance)
-                {
-                    if (ControlGet(pProcAmp, VideoProcAmp_BacklightCompensation, out origBacklightVal, out origBacklightFlags) >= 0 &&
-                        ControlGetRange(pProcAmp, VideoProcAmp_BacklightCompensation, out int blMin, out int blMax, out _, out _, out int blCaps) >= 0)
-                    {
-                        int blFlags = (blCaps & Flags_Manual) != 0 ? Flags_Manual : origBacklightFlags;
-                        int targetBl = Math.Clamp(0, blMin, blMax);
-                        if (ControlSet(pProcAmp, VideoProcAmp_BacklightCompensation, targetBl, blFlags) >= 0)
-                        {
-                            changedBacklight = true;
-                        }
-                    }
-
-                    if (ControlGet(pProcAmp, VideoProcAmp_WhiteBalance, out origWbVal, out origWbFlags) >= 0 &&
-                        ControlGetRange(pProcAmp, VideoProcAmp_WhiteBalance, out int wbMin, out int wbMax, out _, out int wbDef, out int wbCaps) >= 0 &&
-                        (wbCaps & Flags_Manual) != 0)
-                    {
-                        int targetWb = Math.Clamp(wbDef, wbMin, wbMax);
-                        if (ControlSet(pProcAmp, VideoProcAmp_WhiteBalance, targetWb, Flags_Manual) >= 0)
-                        {
-                            changedWhiteBalance = true;
-                        }
-                    }
-                }
+                if (canBacklight && !Apply("Backlight", targetBacklight))
+                { error = ControlApplyError("Backlight"); return false; }
+                if (canWhiteBalance && !Apply("White balance", targetWhiteBalance))
+                { error = ControlApplyError("White balance"); return false; }
             }
 
             int maxSettleExtra = config.WaitForStableExposure ? 16 : 0;
@@ -356,6 +372,7 @@ public static unsafe class WebcamLightSensor
 
             for (int iter = 0; iter < maxReadAttempts && collected < config.SampleFrames; iter++)
             {
+                deadline.ThrowIfExpired();
                 hr = ReaderReadSample(
                     pSourceReader,
                     MF_SOURCE_READER_FIRST_VIDEO_STREAM,
@@ -367,12 +384,14 @@ public static unsafe class WebcamLightSensor
 
                 if (hr < 0)
                 {
+                    SafeRelease(ref pSample);
                     error = I18n.T($"Failed to read frame from webcam (0x{hr:X8}).", $"Kameradan kare okunamadı (0x{hr:X8}).");
                     return false;
                 }
 
                 if (pSample == IntPtr.Zero)
                 {
+                    deadline.ThrowIfExpired();
                     if ((streamFlags & 0x00000001) != 0)
                     {
                         error = I18n.T("Webcam reported a stream error.", "Kamera akış hatası bildirdi.");
@@ -384,6 +403,7 @@ public static unsafe class WebcamLightSensor
 
                 try
                 {
+                    deadline.ThrowIfExpired();
                     if (!AnalyzeSampleFrame(
                             pSample,
                             width,
@@ -445,6 +465,7 @@ public static unsafe class WebcamLightSensor
                 }
             }
 
+            deadline.ThrowIfExpired();
             if (collected == 0)
             {
                 error = I18n.T("Could not capture any valid video frame from webcam.", "Kameradan geçerli görüntü karesi alınamadı.");
@@ -498,28 +519,22 @@ public static unsafe class WebcamLightSensor
         }
         finally
         {
-            // Always restore auto exposure, gain, backlight & white balance before releasing camera
-            if (changedWhiteBalance && pProcAmp != IntPtr.Zero)
+            // Keep the measurement lock until all restore attempts and COM
+            // cleanup complete. Report unverified restoration as a failed measurement.
+            var restore = controls.Restore();
+            if (restore.FailedControls.Count != 0)
             {
-                int restoreFlags = (origWbFlags & Flags_Auto) != 0 ? Flags_Auto : origWbFlags;
-                ControlSet(pProcAmp, VideoProcAmp_WhiteBalance, origWbVal, restoreFlags);
+                restoreFailed = true;
+                measurement = null;
+                string names = string.Join(", ", restore.FailedControls);
+                string restoreError = I18n.T(
+                    $"Camera settings could not be verified as restored ({names}). Check camera settings.",
+                    $"Kamera ayarlarının geri yüklendiği doğrulanamadı ({names}). Kamera ayarlarını kontrol edin.");
+                error = string.IsNullOrEmpty(error) ? restoreError : error + " " + restoreError;
             }
-
-            if (changedBacklight && pProcAmp != IntPtr.Zero)
+            else if (measurement is not null)
             {
-                ControlSet(pProcAmp, VideoProcAmp_BacklightCompensation, origBacklightVal, origBacklightFlags);
-            }
-
-            if (changedGain && pProcAmp != IntPtr.Zero)
-            {
-                int restoreFlags = (origGainFlags & Flags_Auto) != 0 ? Flags_Auto : origGainFlags;
-                ControlSet(pProcAmp, VideoProcAmp_Gain, origGainVal, restoreFlags);
-            }
-
-            if (changedExposure && pCamControl != IntPtr.Zero)
-            {
-                int restoreFlags = (origExpFlags & Flags_Auto) != 0 ? Flags_Auto : origExpFlags;
-                ControlSet(pCamControl, CameraControl_Exposure, origExpVal, restoreFlags);
+                measurement = measurement with { RestoredCameraControls = restore.VerifiedCount };
             }
 
             SafeRelease(ref pProcAmp);
@@ -554,6 +569,29 @@ public static unsafe class WebcamLightSensor
             SafeRelease(ref pEnumAttr);
             MFShutdown();
         }
+    }
+
+    private static string ControlApplyError(string name) => I18n.T(
+        $"Camera control could not be applied and verified ({name}).",
+        $"Kamera ayarı uygulanıp doğrulanamadı ({name}).");
+
+    private static bool PrepareControl(CameraControlTransaction controls,
+        CameraDeadline deadline, IntPtr control, int property, string name, int? requested, out int target)
+    {
+        target = 0;
+        deadline.ThrowIfExpired();
+        if (control == IntPtr.Zero || ControlGetRange(control, property, out int min, out int max, out int step,
+                out int def, out int caps) < 0 || min > max)
+            return false;
+        long value = Math.Clamp(requested ?? def, min, max);
+        if (step > 0) value = min + ((value - min) / step) * step;
+        target = (int)value;
+
+        CameraControlState? Read() => ControlGet(control, property, out int val, out int flags) >= 0
+            ? new CameraControlState(val, flags) : null;
+        bool Write(CameraControlState state) => ControlSet(control, property, state.Value, state.Mode) >= 0;
+        bool captured = controls.Capture(name, Read, Write, min, max);
+        return captured && (caps & Flags_Manual) != 0;
     }
 
     private static double ComputeEstimatedLux(
@@ -873,36 +911,24 @@ public static unsafe class WebcamLightSensor
         }
     }
 
-    private static bool IsLikelyIrOrVirtualCamera(string name)
-    {
-        return name.Contains("IR ", StringComparison.OrdinalIgnoreCase)
-            || name.EndsWith(" IR", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Infrared", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("OBS", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Virtual", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Nvidia Broadcast", StringComparison.OrdinalIgnoreCase);
-    }
+    private static string? GetFriendlyName(IntPtr pActivate) =>
+        GetAttributeString(pActivate, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME);
 
-    private static string? GetFriendlyName(IntPtr pActivate)
+    private static string? GetAttributeString(IntPtr pActivate, Guid key)
     {
-        Guid key = MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME;
         IntPtr pStr = IntPtr.Zero;
         uint cch = 0;
         var vtbl = *(IntPtr**)pActivate;
         var fn = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, uint*, int>)vtbl[13];
         int hr = fn(pActivate, &key, &pStr, &cch);
-        if (hr >= 0 && pStr != IntPtr.Zero)
+        try
         {
-            try
-            {
-                return Marshal.PtrToStringUni(pStr);
-            }
-            finally
-            {
-                Marshal.FreeCoTaskMem(pStr);
-            }
+            return hr >= 0 && pStr != IntPtr.Zero ? Marshal.PtrToStringUni(pStr) : null;
         }
-        return null;
+        finally
+        {
+            if (pStr != IntPtr.Zero) Marshal.FreeCoTaskMem(pStr);
+        }
     }
 
     // --- Direct COM vtable wrappers ---
@@ -916,6 +942,16 @@ public static unsafe class WebcamLightSensor
             release(pUnk);
             pUnk = IntPtr.Zero;
         }
+    }
+
+    private static int AttrGetUINT32(IntPtr pAttr, Guid key, out uint val)
+    {
+        uint tmp = 0;
+        var vtbl = *(IntPtr**)pAttr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, uint*, int>)vtbl[7];
+        int hr = fn(pAttr, &key, &tmp);
+        val = tmp;
+        return hr;
     }
 
     private static int AttrGetUINT64(IntPtr pAttr, Guid key, out ulong val)

@@ -7,6 +7,7 @@ internal enum CameraGateStatus { Acquired, Busy, Abandoned, Unavailable }
 internal sealed class CameraMeasurementGate : IDisposable
 {
     internal const string MutexName = @"Local\AutoCamBrightness_CameraMeasurement";
+    internal const string OperationMutexName = @"Local\AutoCamBrightness_SingleInstance";
     private Mutex? _mutex;
 
     private CameraMeasurementGate(Mutex mutex) => _mutex = mutex;

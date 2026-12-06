@@ -164,7 +164,7 @@ internal sealed class GuiForm : Form
         _brightnessDebounce.Tick += async (_, _) => await FlushBrightnessRequestAsync();
         FormClosing += (_, e) =>
         {
-            if (_brightnessWriting || _pendingBrightness is not null)
+            if (_busy || _brightnessWriting || _pendingBrightness is not null)
             {
                 e.Cancel = true;
                 _lblHeadline.Text = I18n.T("Waiting for the brightness request to finish.",
@@ -1482,11 +1482,20 @@ internal sealed class GuiForm : Form
         UpdateBrightnessControlAvailability();
         try
         {
+            int pause = _config.RespectManualOverride ? _config.ManualOverridePauseMinutes : 0;
             var result = await Task.Run(() =>
             {
-                bool ok = BrightnessController.TrySetBrightness(request.Value, null, false,
-                    out int applied, out string? error);
-                return (ok, applied, error);
+                if (CameraMeasurementGate.TryAcquire(out var lease, CameraMeasurementGate.OperationMutexName) != CameraGateStatus.Acquired)
+                    return (ok: false, applied: -1, error: (string?)"Another adjustment is active.", stateError: (string?)null);
+                using (lease)
+                {
+                    bool ok = BrightnessController.TrySetBrightness(request.Value, null, false,
+                        out int applied, out string? error);
+                    string? stateError = null;
+                    if (ok && !Program.RecordAppliedBrightness(applied, out stateError, pause))
+                        stateError ??= "Manual pause could not be saved.";
+                    return (ok, applied, error, stateError);
+                }
             });
             if (_pendingBrightness is not null || IsDisposed) return;
             if (result.ok)
@@ -1501,6 +1510,12 @@ internal sealed class GuiForm : Form
                 finally { _suppressEvents = previous; }
                 if (request.Preview)
                     _lblCalibHint.Text = I18n.T($"Preview brightness: {result.applied}%", $"Önizleme parlaklığı: %{result.applied}");
+                if (result.stateError is not null)
+                {
+                    _lblHeadline.Text = I18n.T("Brightness changed, but manual pause could not be saved.",
+                        "Parlaklık değişti, ancak manuel duraklatma kaydedilemedi.");
+                    _lblMetrics.Text = result.stateError;
+                }
             }
             else
             {
@@ -1619,10 +1634,22 @@ internal sealed class GuiForm : Form
 
     private static (string Headline, string Details, LightMeasurement? Measurement) ExecuteMeasurementWithReading(AppConfig config, bool applyBrightness)
     {
+        if (CameraMeasurementGate.TryAcquire(out var operation, CameraMeasurementGate.OperationMutexName) != CameraGateStatus.Acquired)
+            return (I18n.T("Another adjustment is active.", "Başka bir ayarlama çalışıyor."), "", null);
+        using var operationLease = operation;
         var power = PowerPolicy.Read();
         var decision = config.DecidePower(power);
         if (applyBrightness && !decision.Allowed)
             return (I18n.T("Automatic adjustment paused by power policy.", "Güç politikası otomatik ayarlamayı durdurdu."), decision.Reason, null);
+        int beforeCapture = -1;
+        if (applyBrightness)
+        {
+            try { _ = RunState.Load(); }
+            catch (Exception ex) when (AtomicJsonFile.IsStorageError(ex))
+            { return (I18n.T("Runtime state unavailable.", "Çalışma durumu okunamadı."), ex.Message, null); }
+            if (!BrightnessController.TryGetBrightness(out beforeCapture, out _))
+                return (I18n.T("Cannot read brightness before measurement.", "Ölçüm öncesi parlaklık okunamadı."), "", null);
+        }
         if (!WebcamLightSensor.TryMeasure(config, out var m, out string? camErr) || m is null)
         {
             return (
@@ -1661,7 +1688,7 @@ internal sealed class GuiForm : Form
         }
 
         var constraint = decision.Constraint(power, gotCur ? cur : null);
-        if (!gotCur || constraint is null || !PowerPolicy.IsUnchanged(constraint, PowerPolicy.Read()))
+        if (!gotCur || beforeCapture != cur || constraint is null || !PowerPolicy.IsUnchanged(constraint, PowerPolicy.Read()))
             return (I18n.T("Automatic adjustment cancelled.", "Otomatik ayarlama iptal edildi."),
                 I18n.T("Power or brightness status is unavailable or changed.", "Güç veya parlaklık durumu okunamadı ya da değişti."), m);
         target = Math.Min(target, constraint.Ceiling);

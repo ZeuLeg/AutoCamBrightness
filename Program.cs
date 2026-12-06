@@ -72,15 +72,15 @@ internal static class Program
         if (args.Length == 1 && args[0] == TaskQueryWorker.Argument)
             return TaskQueryWorker.Run();
 
-        string? languageOverride = null;
-        for (int i = 0; i < args.Length - 1; i++)
+        if (!CommandLine.TryParse(args, out var parsed, out string? argumentError))
         {
-            if (args[i].Equals("--lang", StringComparison.OrdinalIgnoreCase))
-            {
-                languageOverride = args[i + 1];
-                break;
-            }
+            AttachParentConsoleIfNeeded();
+            Console.WriteLine(argumentError);
+            PrintHelp();
+            return 2;
         }
+        var command = parsed!;
+        string? languageOverride = command.Language;
 
         AppConfig config;
         try { config = AppConfig.LoadOrCreate(); }
@@ -92,7 +92,7 @@ internal static class Program
         if (languageOverride is not null)
             I18n.ApplyLanguageSetting(languageOverride);
 
-        bool Has(string flag) => args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
+        bool Has(string flag) => command.Action == flag;
 
         if (Has("--task-status"))
         {
@@ -147,7 +147,7 @@ internal static class Program
             return UninstallTasks();
         }
 
-        if (args.Length == 0 || Has("--gui") || Has("--panel"))
+        if (Has("--gui"))
         {
             System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.SystemAware);
             System.Windows.Forms.Application.EnableVisualStyles();
@@ -159,25 +159,16 @@ internal static class Program
         bool isPeriodic = Has("--periodic");
         bool isAuto = isPeriodic || Has("--auto");
         bool isDryRun = Has("--dry-run");
-        bool isVerbose = isDryRun || Has("--test") || Has("--verbose") || Has("-v");
-
-        string triggerReason = isPeriodic ? "periodic" : isAuto ? "auto" : Has("--now") ? "hotkey-now" : "manual";
-        for (int i = 0; i < args.Length - 1; i++)
-        {
-            if (args[i].Equals("--reason", StringComparison.OrdinalIgnoreCase))
-            {
-                triggerReason = args[i + 1];
-                break;
-            }
-        }
+        bool isVerbose = command.Verbose;
+        string triggerReason = command.Reason ??
+            (isPeriodic ? "periodic" : isAuto ? "auto" : Has("--now") ? "hotkey-now" : "manual");
 
         if (isVerbose)
         {
             AttachParentConsoleIfNeeded();
         }
 
-        using var mutex = new Mutex(initiallyOwned: true, "Local\\AutoCamBrightness_SingleInstance", out bool createdNew);
-        if (!createdNew)
+        if (CameraMeasurementGate.TryAcquire(out var operationLease, CameraMeasurementGate.OperationMutexName) != CameraGateStatus.Acquired)
         {
             WriteVerbose(isVerbose, I18n.T(
                 "Another AutoCamBrightness instance is already running; exiting.",
@@ -185,6 +176,7 @@ internal static class Program
             return 0;
         }
 
+        using var operation = operationLease;
         RunState state;
         try { state = isDryRun ? new RunState() : RunState.Load(); }
         catch (Exception ex) when (AtomicJsonFile.IsStorageError(ex))
@@ -207,14 +199,6 @@ internal static class Program
             return 0;
         }
 
-        // Only an explicit user request clears the manual override pause.
-        if (!isAuto && !isDryRun && state.ManualOverrideUntilUnixMs != 0)
-        {
-            state.ManualOverrideUntilUnixMs = 0;
-            if (!state.TrySave(out string? stateError))
-                return ReportStorageFailure(args, "state.json", stateError ?? "");
-        }
-
         if (isAuto && !isPeriodic && config.WakeDelayMs > 0)
         {
             Thread.Sleep(config.WakeDelayMs);
@@ -232,6 +216,16 @@ internal static class Program
             return 0;
         }
 
+        // Snapshot brightness before opening the camera. A manual change during
+        // capture must not become the new baseline for an automatic write.
+        if (!isDryRun && isAuto && !PassesAutomaticGuards(config, state, isPeriodic))
+            return 0;
+        int beforeCapture = -1;
+        if (!isDryRun && !BrightnessController.TryGetBrightness(out beforeCapture, out _))
+        {
+            WriteVerbose(isVerbose, "[SKIP] Cannot read brightness before measurement.");
+            return 3;
+        }
         if (!WebcamLightSensor.TryMeasure(config, out var measurement, out string? camError) || measurement is null)
         {
             string msg = I18n.T(
@@ -284,6 +278,11 @@ internal static class Program
             WriteVerbose(isVerbose, "[SKIP] Current brightness unavailable; automatic write cancelled.");
             return 3;
         }
+        if (beforeCapture != currentBrightness || (isAuto && IsSessionLocked()))
+        {
+            WriteVerbose(isVerbose, "[SKIP] Brightness or session changed during measurement.");
+            return 0;
+        }
         var constraint = decision.Constraint(power, currentBrightness);
         if (constraint is null || !PowerPolicy.IsUnchanged(constraint, PowerPolicy.Read()))
         {
@@ -294,6 +293,7 @@ internal static class Program
         if (currentBrightness <= constraint.Ceiling &&
             Math.Abs(targetBrightness - currentBrightness) < config.MinChangeThreshold)
         {
+            if (!isAuto) state.ManualOverrideUntilUnixMs = 0;
             if (!RecordApplied(state, currentBrightness, out string? stateError))
                 return ReportStorageFailure(args, "state.json", stateError ?? "");
             WriteVerbose(isVerbose, I18n.T(
@@ -315,6 +315,7 @@ internal static class Program
             return 3;
         }
 
+        if (!isAuto) state.ManualOverrideUntilUnixMs = 0;
         if (!RecordApplied(state, appliedBrightness, out string? saveError))
         {
             string message = I18n.T("Brightness was verified, but runtime state could not be saved.",
@@ -412,12 +413,12 @@ internal static class Program
         return state.TrySave(out error);
     }
 
-    internal static bool RecordAppliedBrightness(int brightness, out string? error)
+    internal static bool RecordAppliedBrightness(int brightness, out string? error, int manualPauseMinutes = 0)
     {
         try
         {
             var state = RunState.Load();
-            state.ManualOverrideUntilUnixMs = 0;
+            state.ManualOverrideUntilUnixMs = manualPauseMinutes > 0 ? NowMs + manualPauseMinutes * 60_000L : 0;
             return RecordApplied(state, brightness, out error);
         }
         catch (Exception ex) when (AtomicJsonFile.IsStorageError(ex))
@@ -508,6 +509,8 @@ internal static class Program
             Console.WriteLine("  AutoCamBrightness.exe --test          Detaylı konsol çıktısıyla ölçüm ve ayar");
             Console.WriteLine("  AutoCamBrightness.exe --dry-run       Parlaklığı değiştirmeden sadece ölçüm");
             Console.WriteLine("  AutoCamBrightness.exe --brightness-status  Ekran parlaklığını ve yöntemi oku");
+            Console.WriteLine("  AutoCamBrightness.exe --power-status       Güç politikasını oku");
+            Console.WriteLine("  AutoCamBrightness.exe --task-status        Görev durumlarını oku");
             Console.WriteLine("  AutoCamBrightness.exe --install-task  Görev Zamanlayıcı görevlerini kurar/günceller");
             Console.WriteLine("  AutoCamBrightness.exe --uninstall-task Tüm görevleri kaldırır");
             Console.WriteLine("  AutoCamBrightness.exe --lang en       Dili geçici olarak seçer (en | tr | auto)");
@@ -523,6 +526,8 @@ internal static class Program
             Console.WriteLine("  AutoCamBrightness.exe --test          Measure & adjust with verbose output");
             Console.WriteLine("  AutoCamBrightness.exe --dry-run       Measure only, do not change brightness");
             Console.WriteLine("  AutoCamBrightness.exe --brightness-status  Read brightness and backend without writing");
+            Console.WriteLine("  AutoCamBrightness.exe --power-status       Read power policy");
+            Console.WriteLine("  AutoCamBrightness.exe --task-status        Read scheduled task status");
             Console.WriteLine("  AutoCamBrightness.exe --install-task  Register/update Task Scheduler tasks");
             Console.WriteLine("  AutoCamBrightness.exe --uninstall-task Remove all scheduled tasks");
             Console.WriteLine("  AutoCamBrightness.exe --lang en       Override language (en | tr | auto)");

@@ -41,6 +41,8 @@ Power-aware automatic adjustment: AC uses the normal curve; battery defaults to 
 
 Use `--task-status` to distinguish missing, registered/enabled, disabled and unknown scheduler tasks. Queries use a bounded read-only Task Scheduler COM worker. Unknown status blocks the corresponding task mutation, and successful create/delete commands require a subsequent state check. Ordinary advanced-settings saves no longer silently recreate an externally removed task. Task mutations are not atomic across both tasks; after a timeout, inspect the actual state before retrying.
 
+CLI commands require an explicit recognized action. Unknown flags, conflicting actions and malformed options are rejected before configuration loading or hardware access. GUI and CLI adjustment operations share a session-local gate; manual sliders persist a verified manual override pause when enabled. Sensor-driven adjustment checks brightness before and after measurement and cancels if it changed. Closing the GUI during an active operation waits for the bounded caller to finish.
+
 Run the hardware-independent regression suite with `dotnet run --project tests/AutoCamBrightness.Tests.csproj -c Release`.
 
 ### Requirements

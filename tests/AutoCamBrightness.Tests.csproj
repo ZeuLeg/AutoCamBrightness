@@ -13,6 +13,7 @@
     <Compile Include="../CameraDeadline.cs" Link="CameraDeadline.cs" />
     <Compile Include="../BrightnessPolicy.cs" Link="BrightnessPolicy.cs" />
     <Compile Include="../PowerPolicy.cs" Link="PowerPolicy.cs" />
+    <Compile Include="../CommandLine.cs" Link="CommandLine.cs" />
     <Compile Include="../TaskQueryPolicy.cs" Link="TaskQueryPolicy.cs" />
     <Compile Include="../BoundedCommand.cs" Link="BoundedCommand.cs" />
     <Compile Include="../AtomicJsonFile.cs" Link="AtomicJsonFile.cs" />

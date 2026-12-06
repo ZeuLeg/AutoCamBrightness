@@ -575,6 +575,24 @@ Assert("Unexpected multiple actions cannot match current executable", () =>
 Assert("Malformed or unrelated XML means unknown", () =>
     TaskQueryPolicy.Parse(true, "<broken").Presence == TaskPresence.Unknown &&
     TaskQueryPolicy.Parse(true, "<Other/>").Presence == TaskPresence.Unknown);
+Assert("Unknown CLI action fails closed", () =>
+    !CommandLine.TryParse(["--typo"], out _, out _));
+Assert("Verbose alone cannot trigger measurement", () =>
+    !CommandLine.TryParse(["--verbose"], out _, out _));
+Assert("Conflicting CLI actions rejected", () =>
+    !CommandLine.TryParse(["--dry-run", "--now"], out _, out _));
+Assert("Flag cannot be consumed as option value", () =>
+    !CommandLine.TryParse(["--reason", "--now"], out _, out _) &&
+    !CommandLine.TryParse(["--lang", "--auto"], out _, out _));
+Assert("CLI options validate language and reason", () =>
+    !CommandLine.TryParse(["--auto", "--lang", "xx"], out _, out _) &&
+    !CommandLine.TryParse(["--auto", "--reason", "bad\nline"], out _, out _));
+Assert("Language alone opens GUI, not hardware adjustment", () =>
+    CommandLine.TryParse(["--lang", "tr"], out var command, out _) &&
+    command is { Action: "--gui", Language: "tr" });
+Assert("Explicit dry run and verbosity remain supported", () =>
+    CommandLine.TryParse(["--DRY-RUN", "--lang", "en", "--reason", "test run", "-v"], out var command, out _) &&
+    command is { Action: "--dry-run", Language: "en", Reason: "test run", Verbose: true });
 Console.WriteLine($"Reliability regression suite: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;
 

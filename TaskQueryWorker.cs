@@ -57,7 +57,8 @@ internal static class TaskQueryWorker
             ((dynamic)service).Connect();
             folder = ((dynamic)service).GetFolder(@"\");
             try { task = ((dynamic)folder!).GetTask(name); }
-            catch (COMException ex) { return TaskQueryPolicy.LookupFailure(ex.HResult); }
+            catch (Exception ex) when (ex is COMException or FileNotFoundException)
+            { return TaskQueryPolicy.LookupFailure(ex.HResult); }
             if (task is null) return Unknown("Task lookup returned no object.");
             bool enabled = ((dynamic)task).Enabled;
             string xml = ((dynamic)task).Xml;

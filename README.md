@@ -10,11 +10,11 @@
 
 **AutoCamBrightness** is a lightweight, zero-background-footprint Windows utility that automatically adjusts your laptop's built-in display brightness by briefly measuring ambient room light through the integrated webcam.
 
-Most Windows laptops ship without a dedicated hardware Ambient Light Sensor (ALS). Instead of running a heavy background daemon that keeps your webcam active, **AutoCamBrightness** runs as an event-driven one-shot `WinExe`: it wakes up for ~1 second at **PC startup**, upon **waking from Sleep / Modern Standby**, or upon **resuming from Hibernate** (or on demand via **`Ctrl + Alt + B`**), measures ambient luminance, smoothly transitions screen brightness, restores camera auto-exposure, and **exits completely** (`0 MB` background RAM, no taskbar/tray clutter).
+Most Windows laptops ship without a dedicated hardware Ambient Light Sensor (ALS). Instead of running a heavy background daemon that keeps your webcam active, **AutoCamBrightness** runs as an event-driven one-shot `WinExe`: it runs briefly at **PC startup**, upon **waking from Sleep / Modern Standby**, or upon **resuming from Hibernate** (or on demand via **`Ctrl + Alt + B`**), measures ambient luminance, smoothly transitions screen brightness, attempts to restore the original camera settings, and normally **exits completely** (`0 MB` background RAM, no taskbar/tray clutter).
 
 ### Key Features
 - **Zero Background Footprint:** Runs only when triggered (`~1s`), shows no console flash or taskbar icon during automatic triggers, and exits immediately after adjusting brightness.
-- **Hardware Fixed-Exposure Metering:** Uses native Windows Media Foundation (`mfplat.dll` / `mfreadwrite.dll`) COM APIs with **zero external NuGet dependencies**. Temporarily locks UVC manual exposure, gain, backlight compensation, and white balance during capture, waits for frame-to-frame sensor stabilization (`ΔY`), and restores full Auto-Exposure before closing so video calls (Zoom/Teams) are never affected.
+- **Hardware Fixed-Exposure Metering:** Uses native Windows Media Foundation (`mfplat.dll` / `mfreadwrite.dll`) COM APIs for camera capture. Temporarily locks UVC manual exposure, gain, backlight compensation, and white balance during capture, waits for frame-to-frame sensor stabilization (`ΔY`), and verifies restoration of changed camera settings before reporting a successful measurement. Camera availability and driver behavior vary.
 - **Screen Glare Mitigation:** Weights the upper/peripheral background region (`75%` default) higher than the lower-center face zone so light reflected from a bright laptop screen onto your face in a dark room does not fool the sensor.
 - **Verified display control:** WMI is preferred; the legacy LCD IOCTL is used only if WMI is unsupported. Requested brightness is mapped to a supported level and the applied value is checked by reading it back.
 - **Full Power-State Coverage:** Supports Windows **User Logon**, **Legacy Sleep (S3)**, **Modern Standby (`S0 Low Power Idle`, Event ID `507`)**, and **Hibernate (`Event ID 1 / 107`)**—including when running on battery power.
@@ -89,10 +89,12 @@ Run the hardware-independent regression suite with `dotnet run --project tests/A
 | `AutoCamBrightness.exe --lang en` | Overrides UI/CLI language (`en`, `tr`, or `auto`) |
 
 ### Configuration (`config.json`)
-A `config.json` file is automatically generated in the application directory on first run (see [`config.example.json`](config.example.json) for a documented template). All settings can also be edited directly from the **Manual Calibration** and **Advanced Settings** tabs.
+A `config.json` file is automatically generated on first run, in the writable application directory for portable builds or under LocalAppData for packaged/read-only installs (see [`config.example.json`](config.example.json) for a documented template). All settings can also be edited directly from the **Manual Calibration** and **Advanced Settings** tabs.
 
 ### License
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE). See the [Privacy Policy](PRIVACY.md): camera frames are never saved or transmitted, and the app has no network access.
+
+Microsoft Store (MSIX) packaging files live in [`packaging/`](packaging) (`build-msix.ps1`).
 
 ---
 
@@ -100,7 +102,7 @@ Released under the [MIT License](LICENSE).
 
 ## Türkçe
 
-**AutoCamBrightness**, donanımsal ortam ışığı sensörü (ALS) bulunmayan Windows laptoplarda dahili webcam üzerinden ~1 saniyeliğine ortam ışığını ölçerek ekran parlaklığını yumuşak geçişle ayarlayan ve hemen kapanan açık kaynaklı bir araçtır.
+**AutoCamBrightness**, donanımsal ortam ışığı sensörü (ALS) bulunmayan Windows laptoplarda dahili webcam üzerinden kısa süreli ortam ışığı ölçümü yaparak ekran parlaklığını yumuşak geçişle ayarlayan ve hemen kapanan açık kaynaklı bir araçtır.
 
 Arka planda sürekli çalışan, görev çubuğunda veya sistem tepsisinde (tray) yer kaplayan servislerin aksine **tetikleme bazlı (`WinExe`)** çalışır: **bilgisayar ilk açıldığında**, **uyku modundan (S3 ve Modern Standby)** veya **hazırda beklemeden (Hibernate)** uyanıldığında (ya da **`Ctrl + Alt + B`** kısayoluna bastığınızda) sessizce çalışır, parlaklığı ayarlar ve tamamen kapanır (`0 MB` arka plan bellek tüketimi).
 
@@ -146,4 +148,4 @@ Arka planda sürekli çalışan, görev çubuğunda veya sistem tepsisinde (tray
    ```
 
 ### Lisans
-[MIT Lisansı](LICENSE) altında sunulmuştur.
+[MIT Lisansı](LICENSE) altında sunulmuştur. [Gizlilik Politikası](PRIVACY.md): kamera görüntüleri asla kaydedilmez veya gönderilmez, uygulama internete bağlanmaz.

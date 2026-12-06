@@ -164,17 +164,21 @@ jobs:
               if ((Value '//t:Actions/t:Exec/t:Command') -ne $exe -or
                   (Value '//t:Actions/t:Exec/t:Arguments') -ne $expectedArgs -or
                   (Value '//t:Actions/t:Exec/t:WorkingDirectory') -ne $dir) { throw "Invalid action: $name" }
-              if ($task.State -eq 'Disabled' -or
-                  (Value '//t:Settings/t:MultipleInstancesPolicy') -ne 'IgnoreNew' -or
-                  (Value '//t:Settings/t:WakeToRun') -ne 'false' -or
-                  (Value '//t:Settings/t:ExecutionTimeLimit') -ne 'PT2M') { throw "Invalid settings: $name" }
+              # Windows export may omit default settings and normalize ISO durations.
+              # Use the effective CIM settings independently of the XML representation.
+              $policy = [string]$task.Settings.MultipleInstances
+              $wake = [bool]$task.Settings.WakeToRun
+              $duration = [Xml.XmlConvert]::ToTimeSpan([string]$task.Settings.ExecutionTimeLimit)
+              Write-Host "Effective settings: $name state=$($task.State), policy=$policy, wake=$wake, duration=$duration"
+              if ($task.State -eq 'Disabled' -or $policy -notin @('IgnoreNew','2') -or
+                  $wake -or $duration -ne [TimeSpan]::FromMinutes(2)) { throw "Invalid effective settings: $name" }
               if ($name -eq $names[0]) {
                 if ($xml.SelectNodes('//t:Triggers/t:LogonTrigger',$ns).Count -ne 1 -or
                     $xml.SelectNodes('//t:Triggers/t:EventTrigger',$ns).Count -ne 3) { throw 'Invalid logon/wake triggers' }
               } else {
-                if ((Value '//t:TimeTrigger/t:Repetition/t:Interval') -ne 'PT4H' -and
-                    (Value '//t:TimeTrigger/t:Repetition/t:Interval') -ne 'PT240M') { throw 'Invalid periodic interval' }
-                if ((Value '//t:Settings/t:DisallowStartIfOnBatteries') -ne 'true') { throw 'Invalid periodic battery policy' }
+                $interval = [Xml.XmlConvert]::ToTimeSpan((Value '//t:TimeTrigger/t:Repetition/t:Interval'))
+                if ($interval -ne [TimeSpan]::FromHours(4)) { throw "Invalid periodic interval: $interval" }
+                if (!$task.Settings.DisallowStartIfOnBatteries) { throw 'Invalid periodic battery policy' }
               }
               Write-Host "Native registration XML verified: $name"
             }

@@ -3,6 +3,18 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Text;
 
+if (args.Length == 1 && args[0] == "--test-command")
+{
+    Console.Error.Write(new string('e', 150000));
+    Console.Write("done");
+    return 0;
+}
+if (args.Length == 1 && args[0] == "--test-command-slow")
+{
+    Thread.Sleep(10000);
+    return 0;
+}
+
 // Synthetic IPC peer only: never opens a camera. Tests exercise the same
 // transport and process lifecycle that production uses.
 if (args.Length >= 1 && args[0] == "--test-worker")
@@ -412,6 +424,34 @@ Assert("Verified smooth steps have a bounded pause", () =>
     var delays = new List<int>();
     return BrightnessPolicy.TryApply(b, 100, true, out int applied, out _, delays.Add) &&
         applied == 100 && delays.SequenceEqual(new[] { 100, 100, 100 });
+});
+Assert("Deadline prevents next smooth write", () =>
+{
+    using var b = new FakeBrightness(20, [20, 40, 60, 80, 100]);
+    bool expired = false;
+    try
+    {
+        BrightnessPolicy.TryApply(b, 100, true, out _, out _, _ => expired = true,
+            () => { if (expired) throw new OperationCanceledException(); });
+        return false;
+    }
+    catch (OperationCanceledException) { return b.Writes.Count == 1; }
+});
+ProcessStartInfo CommandPeer(string argument)
+{
+    var start = new ProcessStartInfo(Environment.ProcessPath!);
+    if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        start.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
+    start.ArgumentList.Add(argument);
+    return start;
+}
+Assert("Command drains full stderr without deadlock", () =>
+    BoundedCommand.Run(CommandPeer("--test-command"), 10000, out string output) == 0 && output.Length == 150000);
+Assert("Command deadline bounds stalled process", () =>
+{
+    var clock = Stopwatch.StartNew();
+    return BoundedCommand.Run(CommandPeer("--test-command-slow"), 500, out _) == -1 &&
+        clock.ElapsedMilliseconds < 3000;
 });
 Console.WriteLine($"Reliability regression suite: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;

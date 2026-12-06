@@ -198,28 +198,7 @@ public static class TaskSchedulerHelper
 """;
     }
 
-    private static int RunSchtasks(string args, out string output)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo("schtasks.exe", args)
-            {
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using var p = Process.Start(psi)!;
-            string stdout = p.StandardOutput.ReadToEnd();
-            string stderr = p.StandardError.ReadToEnd();
-            p.WaitForExit(15000);
-            output = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
-            return p.ExitCode;
-        }
-        catch (Exception ex)
-        {
-            output = ex.Message;
-            return -1;
-        }
-    }
+    private static int RunSchtasks(string args, out string output) =>
+        BoundedCommand.Run(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), args),
+            5000, out output);
 }

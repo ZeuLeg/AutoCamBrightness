@@ -15,7 +15,8 @@ public sealed record LightMeasurement(
     double TemporalNoise,
     double DarkPixelRatio,
     double EstimatedLux,
-    long ElapsedMs
+    long ElapsedMs,
+    int RestoredCameraControls = 0
 );
 
 public static unsafe class WebcamLightSensor
@@ -125,26 +126,46 @@ public static unsafe class WebcamLightSensor
         measurement = null;
         error = null;
 
-        for (int attempt = 0; attempt < 3; attempt++)
+        CameraGateStatus gateStatus = CameraMeasurementGate.TryAcquire(out var lease);
+        if (gateStatus != CameraGateStatus.Acquired)
         {
-            if (TryMeasureOnce(config, out measurement, out error))
+            error = gateStatus switch
             {
-                return true;
-            }
-
-            if (attempt < 2)
-            {
-                Thread.Sleep(700);
-            }
+                CameraGateStatus.Busy => I18n.T(
+                    "Another AutoCamBrightness measurement is in progress; skipped.",
+                    "Başka bir AutoCamBrightness ölçümü sürüyor; atlandı."),
+                CameraGateStatus.Abandoned => I18n.T(
+                    "Previous measurement ended unexpectedly. Check camera settings before retrying.",
+                    "Önceki ölçüm beklenmedik biçimde sonlandı. Tekrar denemeden kamera ayarlarını kontrol edin."),
+                _ => I18n.T("Could not acquire the camera measurement lock.",
+                    "Kamera ölçüm kilidi alınamadı.")
+            };
+            return false;
         }
 
-        return false;
+        using (lease)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                bool measured = TryMeasureOnce(config, out measurement, out error, out bool restoreFailed);
+                if (restoreFailed)
+                {
+                    measurement = null;
+                    return false; // Never retry with uncertain camera state.
+                }
+                if (measured) return true;
+                if (attempt < 2) Thread.Sleep(700);
+            }
+            return false;
+        }
     }
 
-    private static bool TryMeasureOnce(AppConfig config, out LightMeasurement? measurement, out string? error)
+    private static bool TryMeasureOnce(AppConfig config, out LightMeasurement? measurement,
+        out string? error, out bool restoreFailed)
     {
         measurement = null;
         error = null;
+        restoreFailed = false;
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         int hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
@@ -163,14 +184,7 @@ public static unsafe class WebcamLightSensor
         IntPtr pCamControl = IntPtr.Zero;
         IntPtr pProcAmp = IntPtr.Zero;
 
-        bool changedExposure = false;
-        int origExpVal = 0, origExpFlags = Flags_Auto;
-        bool changedGain = false;
-        int origGainVal = 0, origGainFlags = Flags_Auto;
-        bool changedBacklight = false;
-        int origBacklightVal = 0, origBacklightFlags = Flags_Auto;
-        bool changedWhiteBalance = false;
-        int origWbVal = 0, origWbFlags = Flags_Auto;
+        var controls = new CameraControlTransaction();
         int selectedIndex = -1;
 
         try
@@ -270,25 +284,27 @@ public static unsafe class WebcamLightSensor
                 return false;
             }
 
-            // Query camera hardware exposure & gain controls
+            // Never change a camera property unless its current mode/value
+            // were successfully read and can be restored.
             bool usedManualExposure = false;
             int? reportedExposure = null;
 
             if (ReaderGetService(pSourceReader, IID_IAMCameraControl, out pCamControl) >= 0 && pCamControl != IntPtr.Zero)
             {
-                if (ControlGet(pCamControl, CameraControl_Exposure, out origExpVal, out origExpFlags) >= 0)
-                {
-                    reportedExposure = origExpVal;
-                }
+                if (ControlGet(pCamControl, CameraControl_Exposure, out int exp, out _) >= 0)
+                    reportedExposure = exp;
 
-                if (config.UseFixedExposureIfSupported &&
-                    ControlGetRange(pCamControl, CameraControl_Exposure, out int expMin, out int expMax, out _, out _, out int expCaps) >= 0 &&
-                    (expCaps & Flags_Manual) != 0)
+                if (config.UseFixedExposureIfSupported)
                 {
-                    int targetExp = Math.Clamp(config.FixedExposureLog2Sec, expMin, expMax);
-                    if (ControlSet(pCamControl, CameraControl_Exposure, targetExp, Flags_Manual) >= 0)
+                    var status = TryConfigureControl(controls, pCamControl, CameraControl_Exposure,
+                        "Exposure", config.FixedExposureLog2Sec, out int targetExp);
+                    if (status == CameraControlApplyStatus.Failed)
                     {
-                        changedExposure = true;
+                        error = ControlApplyError("Exposure");
+                        return false;
+                    }
+                    if (status == CameraControlApplyStatus.Applied)
+                    {
                         usedManualExposure = true;
                         reportedExposure = targetExp;
                     }
@@ -298,40 +314,26 @@ public static unsafe class WebcamLightSensor
             if (ReaderGetService(pSourceReader, IID_IAMVideoProcAmp, out pProcAmp) >= 0 &&
                 pProcAmp != IntPtr.Zero)
             {
-                if (usedManualExposure &&
-                    ControlGet(pProcAmp, VideoProcAmp_Gain, out origGainVal, out origGainFlags) >= 0 &&
-                    ControlGetRange(pProcAmp, VideoProcAmp_Gain, out int gainMin, out int gainMax, out _, out int gainDef, out int gainCaps) >= 0 &&
-                    (gainCaps & Flags_Manual) != 0)
+                if (usedManualExposure && TryConfigureControl(controls, pProcAmp,
+                        VideoProcAmp_Gain, "Gain", null, out _) == CameraControlApplyStatus.Failed)
                 {
-                    int targetGain = Math.Clamp(gainDef, gainMin, gainMax);
-                    if (ControlSet(pProcAmp, VideoProcAmp_Gain, targetGain, Flags_Manual) >= 0)
-                    {
-                        changedGain = true;
-                    }
+                    error = ControlApplyError("Gain");
+                    return false;
                 }
 
                 if (config.LockBacklightAndWhiteBalance)
                 {
-                    if (ControlGet(pProcAmp, VideoProcAmp_BacklightCompensation, out origBacklightVal, out origBacklightFlags) >= 0 &&
-                        ControlGetRange(pProcAmp, VideoProcAmp_BacklightCompensation, out int blMin, out int blMax, out _, out _, out int blCaps) >= 0)
+                    if (TryConfigureControl(controls, pProcAmp, VideoProcAmp_BacklightCompensation,
+                            "Backlight", 0, out _) == CameraControlApplyStatus.Failed)
                     {
-                        int blFlags = (blCaps & Flags_Manual) != 0 ? Flags_Manual : origBacklightFlags;
-                        int targetBl = Math.Clamp(0, blMin, blMax);
-                        if (ControlSet(pProcAmp, VideoProcAmp_BacklightCompensation, targetBl, blFlags) >= 0)
-                        {
-                            changedBacklight = true;
-                        }
+                        error = ControlApplyError("Backlight");
+                        return false;
                     }
-
-                    if (ControlGet(pProcAmp, VideoProcAmp_WhiteBalance, out origWbVal, out origWbFlags) >= 0 &&
-                        ControlGetRange(pProcAmp, VideoProcAmp_WhiteBalance, out int wbMin, out int wbMax, out _, out int wbDef, out int wbCaps) >= 0 &&
-                        (wbCaps & Flags_Manual) != 0)
+                    if (TryConfigureControl(controls, pProcAmp, VideoProcAmp_WhiteBalance,
+                            "White balance", null, out _) == CameraControlApplyStatus.Failed)
                     {
-                        int targetWb = Math.Clamp(wbDef, wbMin, wbMax);
-                        if (ControlSet(pProcAmp, VideoProcAmp_WhiteBalance, targetWb, Flags_Manual) >= 0)
-                        {
-                            changedWhiteBalance = true;
-                        }
+                        error = ControlApplyError("White balance");
+                        return false;
                     }
                 }
             }
@@ -497,28 +499,22 @@ public static unsafe class WebcamLightSensor
         }
         finally
         {
-            // Always restore auto exposure, gain, backlight & white balance before releasing camera
-            if (changedWhiteBalance && pProcAmp != IntPtr.Zero)
+            // Keep the measurement lock until all restore attempts and COM
+            // cleanup complete. Report unverified restoration as a failed measurement.
+            var restore = controls.Restore();
+            if (restore.FailedControls.Count != 0)
             {
-                int restoreFlags = (origWbFlags & Flags_Auto) != 0 ? Flags_Auto : origWbFlags;
-                ControlSet(pProcAmp, VideoProcAmp_WhiteBalance, origWbVal, restoreFlags);
+                restoreFailed = true;
+                measurement = null;
+                string names = string.Join(", ", restore.FailedControls);
+                string restoreError = I18n.T(
+                    $"Camera settings could not be verified as restored ({names}). Check camera settings.",
+                    $"Kamera ayarlarının geri yüklendiği doğrulanamadı ({names}). Kamera ayarlarını kontrol edin.");
+                error = string.IsNullOrEmpty(error) ? restoreError : error + " " + restoreError;
             }
-
-            if (changedBacklight && pProcAmp != IntPtr.Zero)
+            else if (measurement is not null)
             {
-                ControlSet(pProcAmp, VideoProcAmp_BacklightCompensation, origBacklightVal, origBacklightFlags);
-            }
-
-            if (changedGain && pProcAmp != IntPtr.Zero)
-            {
-                int restoreFlags = (origGainFlags & Flags_Auto) != 0 ? Flags_Auto : origGainFlags;
-                ControlSet(pProcAmp, VideoProcAmp_Gain, origGainVal, restoreFlags);
-            }
-
-            if (changedExposure && pCamControl != IntPtr.Zero)
-            {
-                int restoreFlags = (origExpFlags & Flags_Auto) != 0 ? Flags_Auto : origExpFlags;
-                ControlSet(pCamControl, CameraControl_Exposure, origExpVal, restoreFlags);
+                measurement = measurement with { RestoredCameraControls = restore.VerifiedCount };
             }
 
             SafeRelease(ref pProcAmp);
@@ -553,6 +549,31 @@ public static unsafe class WebcamLightSensor
             SafeRelease(ref pEnumAttr);
             MFShutdown();
         }
+    }
+
+    private static string ControlApplyError(string name) => I18n.T(
+        $"Camera control could not be applied and verified ({name}).",
+        $"Kamera ayarı uygulanıp doğrulanamadı ({name}).");
+
+    private static CameraControlApplyStatus TryConfigureControl(CameraControlTransaction controls,
+        IntPtr control, int property, string name, int? requested, out int target)
+    {
+        target = 0;
+        if (ControlGetRange(control, property, out int min, out int max, out int step,
+                out int def, out int caps) < 0 || min > max || (caps & Flags_Manual) == 0)
+            return CameraControlApplyStatus.Unavailable;
+
+        // Align requested values to the step advertised by the driver.
+        long value = Math.Clamp(requested ?? def, min, max);
+        if (step > 0)
+            value = min + ((value - min) / step) * step;
+        target = (int)value;
+
+        CameraControlState? Read() => ControlGet(control, property, out int val, out int flags) >= 0
+            ? new CameraControlState(val, flags) : null;
+        bool Write(CameraControlState state) => ControlSet(control, property, state.Value, state.Mode) >= 0;
+
+        return controls.TryApply(name, Read, Write, new CameraControlState(target, Flags_Manual), min, max);
     }
 
     private static double ComputeEstimatedLux(

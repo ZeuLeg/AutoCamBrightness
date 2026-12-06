@@ -49,5 +49,156 @@ Check("Missing explicit selection never falls back", [physical], "Missing Camera
 Check("Empty device list", [], "", CameraSelectionStatus.NoSafeAutomaticCamera);
 Check("Whitespace auto filter", [physical], "  ", CameraSelectionStatus.Selected, 1);
 
-Console.WriteLine($"Camera selection regression suite: {passed} passed, {failed} failed");
+void Assert(string name, Func<bool> test)
+{
+    try
+    {
+        if (test()) { Console.WriteLine($"PASS {name}"); passed++; }
+        else { Console.Error.WriteLine($"FAIL {name}"); failed++; }
+    }
+    catch (Exception ex) { Console.Error.WriteLine($"FAIL {name}: {ex.Message}"); failed++; }
+}
+
+var manual = new CameraControlState(20, CameraControlState.Manual);
+var auto = new CameraControlState(10, CameraControlState.Auto);
+var target = new CameraControlState(30, CameraControlState.Manual);
+
+Assert("Unreadable original does not mutate", () =>
+{
+    var tx = new CameraControlTransaction();
+    int writes = 0;
+    var result = tx.TryApply("exposure", () => null, _ => { writes++; return true; }, target, 0, 100);
+    return result == CameraControlApplyStatus.Unavailable && writes == 0 && tx.Restore().VerifiedCount == 0;
+});
+Assert("Unknown original mode does not mutate", () =>
+{
+    var tx = new CameraControlTransaction();
+    int writes = 0;
+    return tx.TryApply("gain", () => new CameraControlState(10, 3),
+        _ => { writes++; return true; }, target, 0, 100) == CameraControlApplyStatus.Unavailable && writes == 0;
+});
+Assert("Out of range original does not mutate", () =>
+{
+    var tx = new CameraControlTransaction();
+    int writes = 0;
+    return tx.TryApply("gain", () => new CameraControlState(-1, 1),
+        _ => { writes++; return true; }, target, 0, 100) == CameraControlApplyStatus.Unavailable && writes == 0;
+});
+Assert("Unchanged manual property requires no write", () =>
+{
+    var tx = new CameraControlTransaction();
+    int writes = 0;
+    var result = tx.TryApply("exposure", () => target, _ => { writes++; return true; }, target, 0, 100);
+    return result == CameraControlApplyStatus.Applied && writes == 0 && tx.Restore().VerifiedCount == 0;
+});
+Assert("Manual original value and mode restored", () =>
+{
+    var tx = new CameraControlTransaction();
+    var state = manual;
+    var result = tx.TryApply("exposure", () => state, s => { state = s; return true; }, target, 0, 100);
+    var restore = tx.Restore();
+    return result == CameraControlApplyStatus.Applied && state == manual &&
+        restore.VerifiedCount == 1 && restore.FailedControls.Count == 0;
+});
+Assert("Auto restore verifies mode, not dynamic value", () =>
+{
+    var tx = new CameraControlTransaction();
+    var state = auto;
+    var result = tx.TryApply("exposure", () => state, s =>
+    { state = s.Mode == CameraControlState.Auto ? s with { Value = 17 } : s; return true; }, target, 0, 100);
+    var restore = tx.Restore();
+    return result == CameraControlApplyStatus.Applied && state.Mode == 1 && state.Value == 17 &&
+        restore.VerifiedCount == 1 && restore.FailedControls.Count == 0;
+});
+Assert("Partial mutation on failed Set still restored", () =>
+{
+    var tx = new CameraControlTransaction();
+    var state = manual;
+    var result = tx.TryApply("gain", () => state, s => { state = s; return s == manual; }, target, 0, 100);
+    var restore = tx.Restore();
+    return result == CameraControlApplyStatus.Failed && state == manual && restore.VerifiedCount == 1;
+});
+Assert("Successful Set without readback match fails", () =>
+{
+    var tx = new CameraControlTransaction();
+    var result = tx.TryApply("gain", () => manual, _ => true, target, 0, 100);
+    return result == CameraControlApplyStatus.Failed && tx.Restore().VerifiedCount == 1;
+});
+Assert("Restore readback mismatch reported", () =>
+{
+    var tx = new CameraControlTransaction();
+    var state = manual;
+    tx.TryApply("exposure", () => state, s => { if (s == target) state = s; return true; }, target, 0, 100);
+    var restore = tx.Restore();
+    return restore.VerifiedCount == 0 && restore.FailedControls.SequenceEqual(new[] { "exposure" });
+});
+Assert("Restore retries transient failure", () =>
+{
+    var tx = new CameraControlTransaction();
+    var state = manual;
+    int restores = 0;
+    tx.TryApply("gain", () => state, s =>
+    {
+        if (s == manual && ++restores == 1) return false;
+        state = s; return true;
+    }, target, 0, 100);
+    return tx.Restore().VerifiedCount == 1 && restores == 2 && state == manual;
+});
+Assert("Restore reverse order and continue after failure", () =>
+{
+    var tx = new CameraControlTransaction();
+    var a = manual; var b = manual;
+    var order = new List<string>();
+    tx.TryApply("first", () => a, s => { a = s; if (s == manual) order.Add("first"); return true; }, target, 0, 100);
+    tx.TryApply("second", () => b, s =>
+    {
+        if (s == manual) { order.Add("second"); return false; }
+        b = s; return true;
+    }, target, 0, 100);
+    var restore = tx.Restore();
+    return restore.VerifiedCount == 1 && restore.FailedControls.SequenceEqual(new[] { "second" }) &&
+        order.SequenceEqual(new[] { "second", "second", "first" }) && a == manual;
+});
+Assert("Restore exception does not skip other controls", () =>
+{
+    var tx = new CameraControlTransaction();
+    var a = manual; var b = manual;
+    tx.TryApply("first", () => a, s => { a = s; return true; }, target, 0, 100);
+    tx.TryApply("second", () => b, s => { if (s == manual) throw new InvalidOperationException(); b = s; return true; }, target, 0, 100);
+    var restore = tx.Restore();
+    return restore.VerifiedCount == 1 && restore.FailedControls.SequenceEqual(new[] { "second" }) && a == manual;
+});
+if (OperatingSystem.IsWindows())
+{
+    Assert("Named gate rejects concurrent measuring thread and releases", () =>
+    {
+        string name = @"Local\AutoCamBrightness_Test_" + Guid.NewGuid().ToString("N");
+        if (CameraMeasurementGate.TryAcquire(out var lease, name) != CameraGateStatus.Acquired) return false;
+        CameraGateStatus observed = CameraGateStatus.Unavailable;
+        var thread = new Thread(() => { observed = CameraMeasurementGate.TryAcquire(out var other, name); other?.Dispose(); });
+        using (lease)
+        {
+            thread.Start();
+            if (!thread.Join(5000) || observed != CameraGateStatus.Busy) return false;
+        }
+        var status = CameraMeasurementGate.TryAcquire(out var next, name);
+        next?.Dispose();
+        return status == CameraGateStatus.Acquired;
+    });
+    Assert("Abandoned gate declines measurement and releases ownership", () =>
+    {
+        string name = @"Local\AutoCamBrightness_Test_" + Guid.NewGuid().ToString("N");
+        using var keepAlive = new Mutex(false, name);
+        var thread = new Thread(() => { keepAlive.WaitOne(); });
+        thread.Start();
+        if (!thread.Join(5000)) return false;
+        var first = CameraMeasurementGate.TryAcquire(out var lease, name);
+        lease?.Dispose();
+        var second = CameraMeasurementGate.TryAcquire(out var next, name);
+        next?.Dispose();
+        return first == CameraGateStatus.Abandoned && second == CameraGateStatus.Acquired;
+    });
+}
+
+Console.WriteLine($"Reliability regression suite: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;

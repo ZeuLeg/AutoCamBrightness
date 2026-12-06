@@ -205,6 +205,10 @@ internal static class Program
             $"Target Brightness : {targetBrightness}%",
             $"Hedef Parlaklık   : %{targetBrightness}"));
 
+        WriteVerbose(isVerbose, I18n.T(
+            $"Camera controls restored and verified: {measurement.RestoredCameraControls}",
+            $"Geri yüklenip doğrulanan kamera ayarı: {measurement.RestoredCameraControls}"));
+
         if (isDryRun)
         {
             WriteVerbose(isVerbose, I18n.T(

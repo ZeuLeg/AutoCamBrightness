@@ -25,6 +25,8 @@ Most Windows laptops ship without a dedicated hardware Ambient Light Sensor (ALS
 ### Camera selection
 Automatic selection checks Windows Plug and Play device information and excludes known virtual and infrared sources. If no physical camera can be identified, or multiple physical cameras cannot be distinguished, the app skips measurement and asks you to choose a camera in Advanced Settings. Explicit camera selections remain supported; identical camera names cannot yet be distinguished. Some driver configurations may require manual selection.
 
+Measurement is serialized across AutoCamBrightness processes in the same Windows session (GUI and scheduled/CLI runs). If the lock is busy, measurement is skipped. Camera settings are changed only when a restorable original value and mode are available; changes and restoration are checked by readback. If restoration cannot be verified, the measurement fails without applying screen brightness. This does not guarantee restoration after forced termination or protect against unrelated camera applications.
+
 Run the hardware-independent regression suite with `dotnet run --project tests/AutoCamBrightness.Tests.csproj -c Release`.
 
 ### Requirements

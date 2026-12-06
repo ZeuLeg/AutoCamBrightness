@@ -1,0 +1,42 @@
+name: Windows baseline
+
+on:
+  push:
+    branches: [main, feature/reliability-foundation]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Record build environment
+        run: dotnet --info
+      - name: Build
+        run: dotnet build AutoCamBrightness.csproj --configuration Release
+      - name: Publish standalone Windows x64 candidate
+        run: dotnet publish AutoCamBrightness.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true --output "${{ runner.temp }}/AutoCamBrightness-baseline"
+      - name: Check executable and help command
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'AutoCamBrightness-baseline/AutoCamBrightness.exe'
+          if (-not (Test-Path $exe -PathType Leaf)) { throw 'Expected executable not found' }
+          Get-FileHash -Algorithm SHA256 $exe
+          $process = Start-Process -FilePath $exe -ArgumentList '--help' -PassThru
+          if (-not $process.WaitForExit(15000)) {
+            $process.Kill()
+            throw 'Help command timed out'
+          }
+          if ($process.ExitCode -ne 0) { throw "Help command failed: $($process.ExitCode)" }

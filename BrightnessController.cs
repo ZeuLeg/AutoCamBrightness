@@ -3,58 +3,62 @@ namespace AutoCamBrightness;
 public static class BrightnessController
 {
     private const string WriteGate = @"Local\AutoCamBrightness_BrightnessWrite";
-
-    private static IBrightnessBackend? OpenBackend(out string? error)
-    {
-        var status = WmiBrightnessBackend.Probe(out var wmi, out error);
-        if (status == WmiProbeStatus.Available) return wmi;
-        // An ambiguous or failed WMI query is not proof that WMI is absent.
-        if (status != WmiProbeStatus.Unsupported) return null;
-        return LegacyBrightnessBackend.TryOpen(out var legacy, out error) ? legacy : null;
-    }
-
     public static bool TryGetBrightness(out int currentBrightness, out string? error) =>
         TryGetBrightnessStatus(out currentBrightness, out _, out _, out error);
 
     internal static bool TryGetBrightnessStatus(out int currentBrightness, out string? backendName,
         out int[] levels, out string? error)
     {
-        currentBrightness = -1;
-        backendName = null;
-        levels = [];
-        using var backend = OpenBackend(out error);
-        if (backend is null || !backend.TryRead(out var snapshot, out error) || !BrightnessPolicy.IsValid(snapshot))
-        {
-            error ??= "No verified screen brightness reading.";
-            return false;
-        }
-        currentBrightness = snapshot!.Current;
-        backendName = backend.Name;
-        levels = snapshot.Levels;
-        return true;
+        var reply = BrightnessWorker.Execute(false, 0, false);
+        currentBrightness = reply.Applied;
+        backendName = reply.Backend;
+        levels = reply.Levels ?? [];
+        error = reply.Error;
+        return reply.Ok;
     }
 
-    // Keep the existing call signature for manual slider callers.
     public static bool TrySetBrightness(int targetBrightness, int? currentBrightness, bool smooth, out string? error) =>
         TrySetBrightness(targetBrightness, currentBrightness, smooth, out _, out error);
 
     public static bool TrySetBrightness(int targetBrightness, int? currentBrightness, bool smooth,
         out int appliedBrightness, out string? error)
     {
-        appliedBrightness = -1;
-        // Never trust a cached pre-measurement brightness for a write.
-        // Re-read the active panel after taking the shared write lock.
+        var reply = BrightnessWorker.Execute(true, Math.Clamp(targetBrightness, 0, 100), smooth);
+        appliedBrightness = reply.Applied;
+        error = reply.Error;
+        return reply.Ok;
+    }
+
+    internal static BrightnessReply ExecuteInWorker(BrightnessRequest request)
+    {
+        var deadline = new CameraDeadline(request.Deadline);
+        deadline.ThrowIfExpired();
         if (CameraMeasurementGate.TryAcquire(out var lease, WriteGate) != CameraGateStatus.Acquired)
-        {
-            error = I18n.T("Another brightness operation is active or the lock is unavailable.",
-                "Başka bir parlaklık işlemi sürüyor veya kilit kullanılamıyor.");
-            return false;
-        }
+            return new(false, -1, null, null, "Another brightness operation is active or the lock is unavailable.");
         using (lease)
-        using (var backend = OpenBackend(out error))
         {
-            if (backend is null) return false;
-            return BrightnessPolicy.TryApply(backend, targetBrightness, smooth, out appliedBrightness, out error);
+            deadline.ThrowIfExpired();
+            var status = WmiBrightnessBackend.Probe(out var wmi, out string? error, deadline.ThrowIfExpired);
+            IBrightnessBackend? selected = wmi;
+            if (status == WmiProbeStatus.Unsupported)
+            {
+                deadline.ThrowIfExpired();
+                LegacyBrightnessBackend.TryOpen(out var legacy, out error, deadline.ThrowIfExpired);
+                selected = legacy;
+            }
+            using var backend = selected;
+            if (backend is null) return new(false, -1, null, null, error);
+            deadline.ThrowIfExpired();
+            if (!request.Write)
+            {
+                if (!backend.TryRead(out var snapshot, out error) || !BrightnessPolicy.IsValid(snapshot))
+                    return new(false, -1, null, null, error ?? "Invalid brightness reading.");
+                deadline.ThrowIfExpired();
+                return new(true, snapshot!.Current, backend.Name, snapshot.Levels, null);
+            }
+            bool ok = BrightnessPolicy.TryApply(backend, request.Target, request.Smooth, out int applied,
+                out error, checkDeadline: deadline.ThrowIfExpired);
+            return new(ok, applied, backend.Name, null, error);
         }
     }
 }

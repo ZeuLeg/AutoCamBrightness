@@ -12,9 +12,10 @@ internal sealed unsafe class LegacyBrightnessBackend : IBrightnessBackend
     private readonly SafeFileHandle _handle;
     private readonly int[] _levels;
     private readonly byte _policy;
+    private readonly Action? _checkDeadline;
     public string Name => "IOCTL";
-    private LegacyBrightnessBackend(SafeFileHandle handle, int[] levels, byte policy)
-        => (_handle, _levels, _policy) = (handle, levels, policy);
+    private LegacyBrightnessBackend(SafeFileHandle handle, int[] levels, byte policy, Action? checkDeadline)
+        => (_handle, _levels, _policy, _checkDeadline) = (handle, levels, policy, checkDeadline);
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct DisplayBrightness
@@ -43,7 +44,7 @@ internal sealed unsafe class LegacyBrightnessBackend : IBrightnessBackend
         return error is null;
     }
 
-    internal static bool TryOpen(out LegacyBrightnessBackend? backend, out string? error)
+    internal static bool TryOpen(out LegacyBrightnessBackend? backend, out string? error, Action? checkDeadline = null)
     {
         backend = null;
         var handle = CreateFileW(@"\\.\LCD", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
@@ -69,7 +70,7 @@ internal sealed unsafe class LegacyBrightnessBackend : IBrightnessBackend
                 error = "Legacy LCD power state or brightness levels are ambiguous.";
                 return false;
             }
-            backend = new LegacyBrightnessBackend(handle, levels, state.Policy);
+            backend = new LegacyBrightnessBackend(handle, levels, state.Policy, checkDeadline);
             return true;
         }
         finally { if (backend is null) handle.Dispose(); }
@@ -104,6 +105,7 @@ internal sealed unsafe class LegacyBrightnessBackend : IBrightnessBackend
         // Preserve the inactive AC/DC preference, rather than overwriting both.
         if (_policy == Ac) state.AcLevel = (byte)level;
         else state.DcLevel = (byte)level;
+        _checkDeadline?.Invoke();
         if (!DeviceIoControl(_handle, SetCurrent, &state, 3, null, 0, out _, IntPtr.Zero))
         {
             error = Failure("IOCTL brightness write");

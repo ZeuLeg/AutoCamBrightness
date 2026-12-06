@@ -67,6 +67,8 @@ internal static class Program
     {
         if (args.Length == 1 && args[0] == CameraWorker.Argument)
             return CameraWorker.Run();
+        if (args.Length == 1 && args[0] == BrightnessWorker.Argument)
+            return BrightnessWorker.Run();
 
         string? languageOverride = null;
         for (int i = 0; i < args.Length - 1; i++)

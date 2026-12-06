@@ -9,8 +9,9 @@ internal sealed class WmiBrightnessBackend : IBrightnessBackend
 {
     private const string Namespace = @"root\WMI";
     private readonly string _instance;
+    private readonly Action? _checkDeadline;
     public string Name => "WMI";
-    private WmiBrightnessBackend(string instance) => _instance = instance;
+    private WmiBrightnessBackend(string instance, Action? checkDeadline) => (_instance, _checkDeadline) = (instance, checkDeadline);
 
     private static bool ExpectedException(Exception ex) =>
         ex is ManagementException or COMException or UnauthorizedAccessException or InvalidOperationException;
@@ -40,7 +41,7 @@ internal sealed class WmiBrightnessBackend : IBrightnessBackend
         return result;
     }
 
-    internal static WmiProbeStatus Probe(out WmiBrightnessBackend? backend, out string? error)
+    internal static WmiProbeStatus Probe(out WmiBrightnessBackend? backend, out string? error, Action? checkDeadline = null)
     {
         backend = null;
         error = null;
@@ -53,7 +54,7 @@ internal sealed class WmiBrightnessBackend : IBrightnessBackend
                 error = "Multiple active WMI brightness displays; automatic selection is unsafe.";
                 return WmiProbeStatus.Unsafe;
             }
-            backend = new WmiBrightnessBackend(active[0].Instance);
+            backend = new WmiBrightnessBackend(active[0].Instance, checkDeadline);
             return WmiProbeStatus.Available;
         }
         catch (Exception ex) when (ExpectedException(ex))
@@ -119,6 +120,7 @@ internal sealed class WmiBrightnessBackend : IBrightnessBackend
             using var parameters = monitor.GetMethodParameters("WmiSetBrightness");
             parameters["Timeout"] = 0u;
             parameters["Brightness"] = (byte)level;
+            _checkDeadline?.Invoke();
             using var result = monitor.InvokeMethod("WmiSetBrightness", parameters, null);
             object? status = result?.Properties.Cast<PropertyData>()
                 .FirstOrDefault(p => p.Name.Equals("ReturnValue", StringComparison.OrdinalIgnoreCase))?.Value;

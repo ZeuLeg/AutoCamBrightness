@@ -55,9 +55,10 @@ internal static class BrightnessPolicy
     // Keep the same backend for the entire transaction, including readback.
     // Never write via another API after an attempt may have changed the panel.
     internal static bool TryApply(IBrightnessBackend backend, int requested, bool smooth,
-        out int applied, out string? error, Action<int>? delay = null)
+        out int applied, out string? error, Action<int>? delay = null, Action? checkDeadline = null)
     {
         applied = -1;
+        checkDeadline?.Invoke();
         if (!backend.TryRead(out var initial, out error) || !IsValid(initial))
         {
             error ??= "Invalid brightness readback or supported levels.";
@@ -77,6 +78,7 @@ internal static class BrightnessPolicy
         for (int i = 0; i < steps.Length; i++)
         {
             int step = steps[i];
+            checkDeadline?.Invoke();
             if (!backend.TryWrite(step, out error))
             {
                 error ??= "Brightness write failed; the display state may have changed.";
@@ -88,6 +90,7 @@ internal static class BrightnessPolicy
             bool verified = false;
             for (int attempt = 0; attempt < 5; attempt++)
             {
+                checkDeadline?.Invoke();
                 if (backend.TryRead(out var actual, out error) && IsValid(actual) && actual!.Current == step)
                 {
                     verified = true;
@@ -103,6 +106,7 @@ internal static class BrightnessPolicy
             if (i < steps.Length - 1) delay(100);
         }
 
+        checkDeadline?.Invoke();
         applied = target;
         error = null;
         return true;

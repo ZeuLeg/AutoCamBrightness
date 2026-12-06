@@ -26,7 +26,14 @@ Most Windows laptops ship without a dedicated hardware Ambient Light Sensor (ALS
 - Windows 10 or Windows 11 (x64) with a laptop internal display (`\\.\LCD`) and integrated webcam
 - [.NET 10 Desktop Runtime / SDK](https://dotnet.microsoft.com/download) (or target `net8.0-windows` / `net9.0-windows` in `AutoCamBrightness.csproj`)
 
-### Quick Start
+### Quick Start (Standalone `.exe` — Easiest)
+1. Download **`AutoCamBrightness.exe`** from [**Releases**](../../releases/latest) and place it in a permanent folder (e.g., `C:\Tools\AutoCamBrightness`).
+   *(If Windows SmartScreen appears on first run, click **More info → Run anyway**.)*
+2. Double-click `AutoCamBrightness.exe`:
+   - On first launch, click **Yes** when prompted to enable automatic Startup / Sleep / Hibernate triggers (or toggle anytime from the **Quick Control** tab—no PowerShell or Admin rights required).
+   - Optionally open the **Manual Calibration** tab to fine-tune brightness points for your room.
+
+### Build from Source
 
 1. **Build the executable:**
    ```powershell
@@ -93,7 +100,14 @@ Arka planda sürekli çalışan, görev çubuğunda veya sistem tepsisinde (tray
 - **Otomatik Çoklu Dil Desteği (`Türkçe` & `English`):** Türkçe Windows'ta otomatik Türkçe, İngilizce/yabancı Windows sistemlerde otomatik İngilizce açılır; üst menüden anlık değiştirilebilir.
 - **İsteğe Bağlı Periyodik Ölçüm:** Değişen ışık koşullarına uyum için her *N* dakikada bir (1–240 dk, ayarlanabilir) yeniden ölçüm yapar. Ayrı bir zamanlanmış görev olarak çalıştığı için yine **arka planda süreç kalmaz**. Oturum kilitliyken, bilgisayar boştayken, isteğe bağlı olarak pildeyken ve **parlaklığı kendiniz elle değiştirdiğinizde** (ayarlanabilir süre boyunca) otomatik olarak atlanır. **Gelişmiş Ayarlar → Periyodik Ölçüm** bölümünden açılır.
 
-### Hızlı Kurulum
+### Hızlı Kurulum (Tek Dosya `.exe` — En Kolay)
+1. [**Releases**](../../releases/latest) sayfasından **`AutoCamBrightness.exe`** dosyasını indirip kalıcı bir klasöre koyun.
+   *(İlk çalıştırmada Windows SmartScreen uyarısı çıkarsa **Ek bilgi → Yine de çalıştır** seçeneğine tıklayın.)*
+2. `AutoCamBrightness.exe` dosyasına çift tıklayın:
+   - İlk açılışta çıkan **"Otomatik Başlatma Etkinleştirilsin mi?"** sorusuna **Evet** demeniz yeterlidir (veya istediğiniz zaman **Hızlı Kontrol** sekmesinden tek tıkla kurup kaldırabilirsiniz; PowerShell veya Yönetici izni gerekmez).
+   - İsterseniz **Manuel Kalibrasyon** sekmesinden odanızın ışık seviyelerine göre parlaklık eğrisini özelleştirebilirsiniz.
+
+### Kaynak Koddan Derleme
 
 1. **Projeyi derleyin:**
    ```powershell

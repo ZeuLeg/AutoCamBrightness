@@ -67,6 +67,7 @@ public sealed class AppConfig
     public int WakeDelayMs { get; set; } = 1200;
     public int CooldownSeconds { get; set; } = 12;
     public bool EnableLogging { get; set; } = true;
+    public bool FirstRunPromptShown { get; set; } = false;
 
     // Periodic re-measurement (separate scheduled task, no background process)
     public bool PeriodicEnabled { get; set; } = false;
@@ -105,7 +106,10 @@ public sealed class AppConfig
         DefaultIgnoreCondition = JsonIgnoreCondition.Never
     };
 
-    public static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "config.json");
+    public static string AppDirectory =>
+        Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+
+    public static string ConfigPath => Path.Combine(AppDirectory, "config.json");
 
     public static AppConfig LoadOrCreate()
     {

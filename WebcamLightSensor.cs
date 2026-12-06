@@ -236,9 +236,18 @@ public static unsafe class WebcamLightSensor
             hr = ActivateMediaSource(devices[selectedIndex], out pMediaSource);
             if (hr < 0 || pMediaSource == IntPtr.Zero)
             {
-                error = I18n.T(
-                    $"Could not open webcam or it is currently in use by another app (0x{hr:X8}).",
-                    $"Kamera açılamadı veya başka bir uygulama tarafından kullanılıyor (0x{hr:X8}).");
+                if (hr == unchecked((int)0x80070005))
+                {
+                    error = I18n.T(
+                        "Camera access denied (0x80070005). Please enable 'Let desktop apps access your camera' in Windows Settings > Privacy & security > Camera.",
+                        "Kamera erişimi reddedildi (0x80070005). Lütfen Windows Ayarlar > Gizlilik ve Güvenlik > Kamera menüsünden masaüstü uygulamalarının kameraya erişimine izin verin.");
+                }
+                else
+                {
+                    error = I18n.T(
+                        $"Could not open webcam or it is currently in use by another app (0x{hr:X8}).",
+                        $"Kamera açılamadı veya başka bir uygulama tarafından kullanılıyor (0x{hr:X8}).");
+                }
                 return false;
             }
 

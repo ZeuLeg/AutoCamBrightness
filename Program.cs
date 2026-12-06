@@ -11,7 +11,7 @@ internal sealed class RunState
     public int LastAppliedBrightness { get; set; } = -1;
     public long ManualOverrideUntilUnixMs { get; set; }
 
-    private static string FilePath => Path.Combine(AppContext.BaseDirectory, "state.json");
+    private static string FilePath => Path.Combine(AppConfig.AppDirectory, "state.json");
 
     public static RunState Load()
     {
@@ -406,7 +406,7 @@ internal static class Program
         }
     }
 
-    private static string LogPath => Path.Combine(AppContext.BaseDirectory, "last_runs.log");
+    private static string LogPath => Path.Combine(AppConfig.AppDirectory, "last_runs.log");
 
     private static void WriteVerbose(bool enabled, string text)
     {

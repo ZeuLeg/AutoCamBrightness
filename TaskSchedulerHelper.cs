@@ -16,9 +16,20 @@ public static class TaskSchedulerHelper
     private static string Esc(string s) => SecurityElement.Escape(s) ?? s;
 
     private static string ExePath =>
-        Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "AutoCamBrightness.exe");
+        Environment.ProcessPath ?? Path.Combine(AppConfig.AppDirectory, "AutoCamBrightness.exe");
 
     public static bool TaskExists(string name) => RunSchtasks($"/Query /TN \"{name}\"", out _) == 0;
+
+    public static bool IsTaskPointingToCurrentExe(string name)
+    {
+        if (RunSchtasks($"/Query /TN \"{name}\" /XML", out string xml) != 0 || string.IsNullOrWhiteSpace(xml))
+        {
+            return false;
+        }
+        string expected = Esc(ExePath);
+        return xml.Contains($"<Command>{expected}</Command>", StringComparison.OrdinalIgnoreCase) ||
+               xml.Contains($"<Command>\"{expected}\"</Command>", StringComparison.OrdinalIgnoreCase);
+    }
 
     public static bool InstallMainTask(out string? error)
     {

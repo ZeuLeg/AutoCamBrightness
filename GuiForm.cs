@@ -150,6 +150,7 @@ internal sealed class GuiForm : Form
         LoadConfigIntoControls();
         ApplyLocalization();
         RefreshCurrentScreenBrightnessSlider();
+        Shown += OnFormFirstShown;
     }
 
     private Panel BuildTopHeaderBar()
@@ -848,7 +849,7 @@ internal sealed class GuiForm : Form
             Height = 30,
             Margin = new Padding(0, 0, 8, 0)
         };
-        _btnOpenLog.Click += (_, _) => OpenFileInNotepad(Path.Combine(AppContext.BaseDirectory, "last_runs.log"));
+        _btnOpenLog.Click += (_, _) => OpenFileInNotepad(Path.Combine(AppConfig.AppDirectory, "last_runs.log"));
 
         _btnOpenConfig = new Button
         {
@@ -1474,6 +1475,48 @@ internal sealed class GuiForm : Form
             }
         }
         _cmbCamera.SelectedIndex = selectedIdx;
+    }
+
+    private void OnFormFirstShown(object? sender, EventArgs e)
+    {
+        bool mainExists = TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.MainTaskName);
+
+        // If user moved the exe to a different folder after installing the task, auto-heal the registered path
+        if (mainExists && !TaskSchedulerHelper.IsTaskPointingToCurrentExe(TaskSchedulerHelper.MainTaskName))
+        {
+            if (TaskSchedulerHelper.InstallMainTask(out _))
+            {
+                TaskSchedulerHelper.ApplyPeriodicTask(_config, out _);
+                RefreshTaskStatusBadge();
+                _lblHeadline.Text = I18n.T(
+                    "Auto-updated scheduled task path to match new executable location.",
+                    "Uygulama taşındığı için otomatik görev yolu yeni konuma güncellendi.");
+            }
+            return;
+        }
+
+        if (!mainExists && !_config.FirstRunPromptShown)
+        {
+            _config.FirstRunPromptShown = true;
+            _config.Save();
+
+            string promptMsg = I18n.T(
+                "Would you like to enable automatic brightness adjustment at Windows startup and when waking from sleep/hibernate?\n\n(No background process stays running — you can remove this anytime with one click.)",
+                "Windows açıldığında ve uyku / hazırda bekleme modundan uyandığında ekran parlaklığının otomatik ayarlanmasını etkinleştirmek ister misiniz?\n\n(Arka planda sürekli çalışan bir süreç kalmaz — istediğiniz an tek tıkla kaldırabilirsiniz.)");
+            string promptTitle = I18n.T("Enable Automatic Startup & Wake?", "Otomatik Başlatma Etkinleştirilsin mi?");
+
+            var answer = MessageBox.Show(
+                this,
+                promptMsg,
+                promptTitle,
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+
+            if (answer == DialogResult.Yes)
+            {
+                InstallTasksFromGui();
+            }
+        }
     }
 
     private void RefreshTaskStatusBadge()

@@ -32,7 +32,7 @@ jobs:
       - name: Reliability regression tests
         run: dotnet run --project tests/AutoCamBrightness.Tests.csproj --configuration Release
       - name: Build
-        run: dotnet build AutoCamBrightness.csproj --configuration Release
+        run: dotnet build AutoCamBrightness.csproj --configuration Release -warnaserror
       - name: Publish standalone Windows x64 candidate
         run: dotnet publish AutoCamBrightness.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true --output "${{ runner.temp }}/AutoCamBrightness-baseline"
       - name: Check executable and help command
@@ -74,3 +74,38 @@ jobs:
           } finally {
             $process.Dispose()
           }
+
+      - name: Build unsigned MSIX validation candidate
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'AutoCamBrightness-msix-ci'
+          & ./packaging/build-msix.ps1 -IdentityName 'ZeuLeg.AutoCamBrightness.Test' -Publisher 'CN=AutoCamBrightness Test' -PublisherDisplayName 'Local Test' -Version '1.0.3.0' -OutDir $out -RequireInstalledSdk
+          $msix = Join-Path $out 'AutoCamBrightness_1.0.3.0_x64.msix'
+          $upload = Join-Path $out 'AutoCamBrightness_1.0.3.0_x64.msixupload'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead($msix)
+          try {
+            $names = @($zip.Entries | ForEach-Object FullName)
+            foreach ($required in @('AutoCamBrightness.exe','AppxManifest.xml','resources.pri','AppxBlockMap.xml')) {
+              if ($names -notcontains $required) { throw "Missing MSIX entry $required" }
+            }
+            if ($names | Where-Object { $_ -match '(?i)(^|/)(config\.json|state\.json|last_runs\.log|[^/]*\.pfx|[^/]*\.lock)$' }) {
+              throw 'Unexpected runtime state or certificate inside package'
+            }
+            $manifestEntry = $zip.GetEntry('AppxManifest.xml')
+            $reader = [IO.StreamReader]::new($manifestEntry.Open())
+            try { [xml]$manifest = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            if ($manifest.Package.Identity.Name -ne 'ZeuLeg.AutoCamBrightness.Test' -or
+                $manifest.Package.Identity.Publisher -ne 'CN=AutoCamBrightness Test') { throw 'Unexpected test identity' }
+            Write-Host "MSIX contents OK ($($names.Count) entries)"
+          } finally { $zip.Dispose() }
+          $zip = [IO.Compression.ZipFile]::OpenRead($upload)
+          try {
+            if ($zip.Entries.Count -ne 1 -or $zip.Entries[0].Name -ne [IO.Path]::GetFileName($msix)) { throw 'Invalid upload archive' }
+            $stream = $zip.Entries[0].Open()
+            try { $embeddedHash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash } finally { $stream.Dispose() }
+            if ($embeddedHash -ne (Get-FileHash $msix -Algorithm SHA256).Hash) { throw 'Embedded MSIX differs' }
+          } finally { $zip.Dispose() }
+          Get-Item $msix,$upload | Select-Object Name,Length
+          Get-FileHash $msix,$upload -Algorithm SHA256
+          Write-Host 'Unsigned test package validation OK; no signing, install or publication.'

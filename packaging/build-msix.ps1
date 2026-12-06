@@ -19,7 +19,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Publisher,
     [Parameter(Mandatory = $true)][string]$PublisherDisplayName,
     [string]$Version = "1.0.3.0",
-    [string]$OutDir
+    [string]$OutDir,
+    [switch]$RequireInstalledSdk
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,7 +45,7 @@ New-Item -ItemType Directory -Force -Path $layout | Out-Null
 
 Write-Host "==> Publishing self-contained x64 build..."
 dotnet publish (Join-Path $repo "AutoCamBrightness.csproj") -c Release -r win-x64 --self-contained true `
-    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o $layout --nologo
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=false -p:DebugType=none -o $layout --nologo -warnaserror
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
 
 Write-Host "==> Copying assets and rendering manifest..."
@@ -65,19 +66,17 @@ function Find-MakeAppx {
         Sort-Object FullName -Descending | Select-Object -First 1
     if ($sdk) { return $sdk.FullName }
 
-    $tools = Join-Path $env:TEMP "AutoCamBrightness-msix-tools"
-    $cached = Get-ChildItem $tools -Recurse -Filter makeappx.exe -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
-    if ($cached) { return $cached.FullName }
+    if ($RequireInstalledSdk) { throw "Windows SDK MakeAppx not installed." }
 
-    Write-Host "==> Downloading MakeAppx (Microsoft.Windows.SDK.BuildTools NuGet package)..."
-    New-Item -ItemType Directory -Force -Path $tools | Out-Null
-    $index = Invoke-RestMethod "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.buildtools/index.json"
-    $ver = ($index.versions | Where-Object { $_ -notmatch '-' } | Select-Object -Last 1)
+    # Fixed Microsoft package version; unique directory avoids stale cached
+    # binaries and deleting files in another build's working directory.
+    $ver = "10.0.26100.9457"
+    $tools = Join-Path $OutDir "sdk-buildtools"
+    New-Item -ItemType Directory -Path $tools | Out-Null
     $nupkg = Join-Path $tools "buildtools.zip"
+    Write-Host "==> Downloading Microsoft.Windows.SDK.BuildTools $ver"
     Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.buildtools/$ver/microsoft.windows.sdk.buildtools.$ver.nupkg" -OutFile $nupkg
     $extract = Join-Path $tools "pkg"
-    if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
     [System.IO.Compression.ZipFile]::ExtractToDirectory($nupkg, $extract)
     $found = Get-ChildItem $extract -Recurse -Filter makeappx.exe | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
     if (-not $found) { throw "makeappx.exe not found in BuildTools package" }
@@ -86,6 +85,7 @@ function Find-MakeAppx {
 
 $makeappx = Find-MakeAppx
 Write-Host "==> Using $makeappx"
+Write-Host "MakeAppx file version: $((Get-Item $makeappx).VersionInfo.FileVersion)"
 
 # Build resources.pri so the scale/targetsize-qualified logo files resolve to the names in the manifest
 $makepri = Join-Path (Split-Path $makeappx) "makepri.exe"

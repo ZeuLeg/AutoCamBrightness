@@ -33,6 +33,8 @@ Use `--brightness-status` to read the active display brightness, backend and sup
 
 Configuration and runtime-state files use a same-directory flushed temporary file and atomic replacement. A persistent sidecar lock serializes cooperating writers; stale revisions are rejected instead of silently overwriting newer data. Invalid JSON is preserved, and automatic adjustment stops until the file is corrected. External editors do not participate in the lock protocol; do not edit JSON concurrently with saves. `--dry-run` does not update runtime state.
 
+Smooth transitions verify each supported intermediate level before issuing the next write, and stop if any step cannot be verified. GUI brightness sliders coalesce rapid changes and perform writes off the UI thread, without overlapping measurements. A failed write is reported, not blindly retried.
+
 Run the hardware-independent regression suite with `dotnet run --project tests/AutoCamBrightness.Tests.csproj -c Release`.
 
 ### Requirements

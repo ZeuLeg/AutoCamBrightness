@@ -67,15 +67,6 @@ internal static class BrightnessPolicy
         int target = NearestLevel(requested, snapshot.Levels);
         int[] steps = Transition(snapshot.Current, requested, snapshot.Levels, smooth);
         delay ??= Thread.Sleep;
-        for (int i = 0; i < steps.Length; i++)
-        {
-            if (!backend.TryWrite(steps[i], out error))
-            {
-                error ??= "Brightness write failed; the display state may have changed.";
-                return false;
-            }
-            if (i < steps.Length - 1) delay(35);
-        }
         if (steps.Length == 0)
         {
             applied = snapshot.Current;
@@ -83,17 +74,37 @@ internal static class BrightnessPolicy
             return true;
         }
 
-        for (int attempt = 0; attempt < 5; attempt++)
+        for (int i = 0; i < steps.Length; i++)
         {
-            if (backend.TryRead(out var actual, out error) && IsValid(actual) && actual!.Current == target)
+            int step = steps[i];
+            if (!backend.TryWrite(step, out error))
             {
-                applied = actual.Current;
-                error = null;
-                return true;
+                error ??= "Brightness write failed; the display state may have changed.";
+                return false;
             }
-            if (attempt < 4) delay(100);
+
+            // Verify each step before issuing another write. A provider that
+            // silently ignores or delays writes must not receive a blind burst.
+            bool verified = false;
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                if (backend.TryRead(out var actual, out error) && IsValid(actual) && actual!.Current == step)
+                {
+                    verified = true;
+                    break;
+                }
+                if (attempt < 4) delay(100);
+            }
+            if (!verified)
+            {
+                error = $"Requested supported brightness {step}% could not be verified; transition stopped.";
+                return false;
+            }
+            if (i < steps.Length - 1) delay(100);
         }
-        error = $"Requested supported brightness {target}% could not be verified; the display may have changed.";
-        return false;
+
+        applied = target;
+        error = null;
+        return true;
     }
 }

@@ -394,6 +394,25 @@ Assert("Missing WMI output permits mandatory readback", () => BrightnessPolicy.C
 Assert("WMI explicit success permits readback", () => BrightnessPolicy.CanVerifyWmiWrite(0u));
 Assert("WMI explicit error or unexpected status type fails", () =>
     !BrightnessPolicy.CanVerifyWmiWrite(1u) && !BrightnessPolicy.CanVerifyWmiWrite("0"));
+Assert("Smooth transition waits for readback before next write", () =>
+{
+    using var b = new FakeBrightness(20, [20, 40, 60, 80, 100]) { StaleReads = 2, RequirePriorReadback = true };
+    return BrightnessPolicy.TryApply(b, 100, true, out int applied, out _, _ => { }) &&
+        applied == 100 && b.Writes.SequenceEqual(new[] { 40, 60, 80, 100 });
+});
+Assert("Unverified intermediate step stops smooth transition", () =>
+{
+    using var b = new FakeBrightness(20, [20, 40, 60, 80, 100]) { IgnoreWrites = true };
+    return !BrightnessPolicy.TryApply(b, 100, true, out int applied, out _, _ => { }) &&
+        applied == -1 && b.Writes.SequenceEqual(new[] { 40 });
+});
+Assert("Verified smooth steps have a bounded pause", () =>
+{
+    using var b = new FakeBrightness(20, [20, 40, 60, 80, 100]);
+    var delays = new List<int>();
+    return BrightnessPolicy.TryApply(b, 100, true, out int applied, out _, delays.Add) &&
+        applied == 100 && delays.SequenceEqual(new[] { 100, 100, 100 });
+});
 Console.WriteLine($"Reliability regression suite: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;
 
@@ -403,6 +422,7 @@ internal sealed class FakeBrightness(int current, int[] levels) : IBrightnessBac
     internal List<int> Writes { get; } = [];
     internal bool IgnoreWrites { get; init; }
     internal bool FailWrites { get; init; }
+    internal bool RequirePriorReadback { get; init; }
     internal int StaleReads { get; set; }
     private int _value = current;
     private int _pending = current;
@@ -415,6 +435,11 @@ internal sealed class FakeBrightness(int current, int[] levels) : IBrightnessBac
     }
     public bool TryWrite(int level, out string? error)
     {
+        if (RequirePriorReadback && _value != _pending)
+        {
+            error = "Previous write not verified";
+            return false;
+        }
         Writes.Add(level);
         _pending = level;
         error = FailWrites ? "synthetic failure" : null;

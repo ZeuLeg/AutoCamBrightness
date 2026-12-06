@@ -11,6 +11,9 @@ internal sealed class GuiForm : Form
     private readonly AppConfig _config;
     private bool _busy;
     private bool _suppressEvents;
+    private readonly System.Windows.Forms.Timer _brightnessDebounce = new() { Interval = 180 };
+    private (int Value, bool Preview)? _pendingBrightness;
+    private bool _brightnessWriting;
 
     // Top bar (Language selector)
     private Label _lblAppHeader = null!;
@@ -154,6 +157,17 @@ internal sealed class GuiForm : Form
         ApplyLocalization();
         RefreshCurrentScreenBrightnessSlider();
         Shown += OnFormFirstShown;
+        _brightnessDebounce.Tick += async (_, _) => await FlushBrightnessRequestAsync();
+        FormClosing += (_, e) =>
+        {
+            if (_brightnessWriting || _pendingBrightness is not null)
+            {
+                e.Cancel = true;
+                _lblHeadline.Text = I18n.T("Waiting for the brightness request to finish.",
+                    "Parlaklık isteğinin tamamlanması bekleniyor.");
+            }
+        };
+        FormClosed += (_, _) => _brightnessDebounce.Dispose();
     }
 
     private Panel BuildTopHeaderBar()
@@ -319,17 +333,7 @@ internal sealed class GuiForm : Form
         _trkLiveBrightness.Scroll += (_, _) =>
         {
             if (_suppressEvents) return;
-            int val = _trkLiveBrightness.Value;
-            if (BrightnessController.TrySetBrightness(val, null, smooth: false, out int applied, out string? error))
-            {
-                _lblLiveBrightnessVal.Text = I18n.IsTr ? $"%{applied}" : $"{applied}%";
-            }
-            else
-            {
-                _lblLiveBrightnessVal.Text = "--%";
-                _lblHeadline.Text = I18n.T("Brightness could not be verified.", "Parlaklık doğrulanamadı.");
-                _lblMetrics.Text = error ?? "";
-            }
+            QueueBrightness(_trkLiveBrightness.Value, preview: false);
         };
 
         sliderPanel.Controls.Add(_trkLiveBrightness, 0, 0);
@@ -612,14 +616,17 @@ internal sealed class GuiForm : Form
             }
             if (_chkLivePreviewOnDrag.Checked && !_suppressEvents)
             {
-                if (!BrightnessController.TrySetBrightness(v, null, smooth: false, out int applied, out string? previewError))
-                {
-                    _lblCalibHint.Text = previewError ?? I18n.T("Brightness not verified.", "Parlaklık doğrulanamadı.");
-                }
-                else
-                {
-                    _lblCalibHint.Text = I18n.T($"Preview brightness: {applied}%", $"Önizleme parlaklığı: %{applied}");
-                }
+                QueueBrightness(v, preview: true);
+            }
+        };
+
+        _chkLivePreviewOnDrag.CheckedChanged += (_, _) =>
+        {
+            if (!_chkLivePreviewOnDrag.Checked && _pendingBrightness is { Preview: true })
+            {
+                _pendingBrightness = null;
+                _brightnessDebounce.Stop();
+                UpdateBrightnessControlAvailability();
             }
         };
 
@@ -1399,11 +1406,89 @@ internal sealed class GuiForm : Form
         return true;
     }
 
+    // A single UI-thread queue coalesces slider events. Only the newest pending
+    // value is applied after any in-flight write finishes.
+    private void QueueBrightness(int value, bool preview)
+    {
+        if (_busy || _suppressEvents) return;
+        _pendingBrightness = (value, preview);
+        if (preview)
+            _lblCalibHint.Text = I18n.T("Preview pending...", "Önizleme bekliyor...");
+        else
+            _lblLiveBrightnessVal.Text = "...";
+        _brightnessDebounce.Stop();
+        if (!_brightnessWriting) _brightnessDebounce.Start();
+        UpdateBrightnessControlAvailability();
+    }
+
+    private void UpdateBrightnessControlAvailability()
+    {
+        bool canMeasure = !_busy && !_brightnessWriting && _pendingBrightness is null;
+        _btnAutoAdjust.Enabled = canMeasure;
+        _btnMeasureOnly.Enabled = canMeasure;
+        _btnCaptureCurrentLight.Enabled = canMeasure;
+        _trkLiveBrightness.Enabled = !_busy;
+        _trkPointBrightness.Enabled = !_busy;
+        _numPointBrightness.Enabled = !_busy;
+    }
+
+    private async Task FlushBrightnessRequestAsync()
+    {
+        _brightnessDebounce.Stop();
+        if (_brightnessWriting || _busy || _pendingBrightness is not { } request) return;
+        _pendingBrightness = null;
+        _brightnessWriting = true;
+        UpdateBrightnessControlAvailability();
+        try
+        {
+            var result = await Task.Run(() =>
+            {
+                bool ok = BrightnessController.TrySetBrightness(request.Value, null, false,
+                    out int applied, out string? error);
+                return (ok, applied, error);
+            });
+            if (_pendingBrightness is not null || IsDisposed) return;
+            if (result.ok)
+            {
+                bool previous = _suppressEvents;
+                _suppressEvents = true;
+                try
+                {
+                    _trkLiveBrightness.Value = Math.Clamp(result.applied, 0, 100);
+                    _lblLiveBrightnessVal.Text = I18n.IsTr ? $"%{result.applied}" : $"{result.applied}%";
+                }
+                finally { _suppressEvents = previous; }
+                if (request.Preview)
+                    _lblCalibHint.Text = I18n.T($"Preview brightness: {result.applied}%", $"Önizleme parlaklığı: %{result.applied}");
+            }
+            else
+            {
+                _lblLiveBrightnessVal.Text = "--%";
+                string message = result.error ?? I18n.T("Brightness not verified.", "Parlaklık doğrulanamadı.");
+                if (request.Preview) _lblCalibHint.Text = message;
+                else
+                {
+                    _lblHeadline.Text = I18n.T("Brightness could not be verified.", "Parlaklık doğrulanamadı.");
+                    _lblMetrics.Text = message;
+                }
+            }
+        }
+        finally
+        {
+            _brightnessWriting = false;
+            if (!IsDisposed)
+            {
+                UpdateBrightnessControlAvailability();
+                if (_pendingBrightness is not null) _brightnessDebounce.Start();
+            }
+        }
+    }
+
     private async Task CapturePointFromCameraAsync()
     {
-        if (_busy) return;
+        if (_busy || _brightnessWriting || _pendingBrightness is not null) return;
         _busy = true;
-        _btnCaptureCurrentLight.Enabled = false;
+        UpdateBrightnessControlAvailability();
         _btnCaptureCurrentLight.Text = I18n.T("Measuring...", "Ölçülüyor...");
 
         try
@@ -1458,17 +1543,16 @@ internal sealed class GuiForm : Form
         finally
         {
             _btnCaptureCurrentLight.Text = I18n.T("1. Measure Current Light", "1. Şu Anki Işığı Ölç");
-            _btnCaptureCurrentLight.Enabled = true;
             _busy = false;
+            UpdateBrightnessControlAvailability();
         }
     }
 
     private async Task RunActionAsync(bool applyBrightness)
     {
-        if (_busy) return;
+        if (_busy || _brightnessWriting || _pendingBrightness is not null) return;
         _busy = true;
-        _btnAutoAdjust.Enabled = false;
-        _btnMeasureOnly.Enabled = false;
+        UpdateBrightnessControlAvailability();
         _lblHeadline.Text = I18n.T("Measuring ambient light via webcam...", "Webcam ile ortam ışığı ölçülüyor...");
 
         try
@@ -1487,9 +1571,8 @@ internal sealed class GuiForm : Form
         }
         finally
         {
-            _btnAutoAdjust.Enabled = true;
-            _btnMeasureOnly.Enabled = true;
             _busy = false;
+            UpdateBrightnessControlAvailability();
         }
     }
 

@@ -87,6 +87,19 @@ internal static class Program
 
         bool Has(string flag) => args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
 
+        if (Has("--brightness-status"))
+        {
+            AttachParentConsoleIfNeeded();
+            if (!BrightnessController.TryGetBrightnessStatus(out int brightness, out string? backend,
+                    out int[] levels, out string? statusError))
+            {
+                Console.WriteLine(statusError);
+                return 3;
+            }
+            Console.WriteLine($"Backend={backend}; Current={brightness}; SupportedLevels={levels.Length}");
+            return 0;
+        }
+
         if (Has("--help") || Has("-h") || Has("/?"))
         {
             AttachParentConsoleIfNeeded();
@@ -234,7 +247,7 @@ internal static class Program
                 targetBrightness,
                 gotCurrent ? currentBrightness : null,
                 config.SmoothTransition,
-                out string? setErr))
+                out int appliedBrightness, out string? setErr))
         {
             string errMsg = $"[ERR] SetBrightness failed ({triggerReason}): {setErr} | Target={targetBrightness}%";
             WriteVerbose(isVerbose, errMsg);
@@ -242,12 +255,12 @@ internal static class Program
             return 3;
         }
 
-        RecordApplied(state, targetBrightness);
+        RecordApplied(state, appliedBrightness);
         string fromStr = gotCurrent ? $"{currentBrightness}%" : "?";
         WriteVerbose(isVerbose, I18n.T(
-            $"Success: Screen brightness adjusted {fromStr} -> {targetBrightness}%.",
-            $"Başarılı: Ekran parlaklığı {fromStr} -> %{targetBrightness} olarak ayarlandı."));
-        Log(config, $"[OK] Trigger={triggerReason} | Camera='{measurement.CameraName}' | EffectiveY={measurement.EffectiveY:F1} (~{measurement.EstimatedLux:F1} Lux) | Brightness: {fromStr} -> {targetBrightness}% | Elapsed={measurement.ElapsedMs}ms");
+            $"Success: Screen brightness verified {fromStr} -> {appliedBrightness}% (requested {targetBrightness}%).",
+            $"Başarılı: Ekran parlaklığı {fromStr} -> %{appliedBrightness} olarak doğrulandı (hedef %{targetBrightness})."));
+        Log(config, $"[OK] Trigger={triggerReason} | Camera='{measurement.CameraName}' | EffectiveY={measurement.EffectiveY:F1} (~{measurement.EstimatedLux:F1} Lux) | Brightness: {fromStr} -> {appliedBrightness}% | Requested={targetBrightness}% | Elapsed={measurement.ElapsedMs}ms");
         return 0;
     }
 
@@ -393,6 +406,7 @@ internal static class Program
             Console.WriteLine("  AutoCamBrightness.exe --periodic      Periyodik mod (kilit/boşta/manuel ayar korumalı)");
             Console.WriteLine("  AutoCamBrightness.exe --test          Detaylı konsol çıktısıyla ölçüm ve ayar");
             Console.WriteLine("  AutoCamBrightness.exe --dry-run       Parlaklığı değiştirmeden sadece ölçüm");
+            Console.WriteLine("  AutoCamBrightness.exe --brightness-status  Ekran parlaklığını ve yöntemi oku");
             Console.WriteLine("  AutoCamBrightness.exe --install-task  Görev Zamanlayıcı görevlerini kurar/günceller");
             Console.WriteLine("  AutoCamBrightness.exe --uninstall-task Tüm görevleri kaldırır");
             Console.WriteLine("  AutoCamBrightness.exe --lang en       Dili geçici olarak seçer (en | tr | auto)");
@@ -407,6 +421,7 @@ internal static class Program
             Console.WriteLine("  AutoCamBrightness.exe --periodic      Periodic mode (skips when locked/idle/manually overridden)");
             Console.WriteLine("  AutoCamBrightness.exe --test          Measure & adjust with verbose output");
             Console.WriteLine("  AutoCamBrightness.exe --dry-run       Measure only, do not change brightness");
+            Console.WriteLine("  AutoCamBrightness.exe --brightness-status  Read brightness and backend without writing");
             Console.WriteLine("  AutoCamBrightness.exe --install-task  Register/update Task Scheduler tasks");
             Console.WriteLine("  AutoCamBrightness.exe --uninstall-task Remove all scheduled tasks");
             Console.WriteLine("  AutoCamBrightness.exe --lang en       Override language (en | tr | auto)");

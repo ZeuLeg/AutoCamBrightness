@@ -280,5 +280,76 @@ Assert("Worker timeout discards late result without killing cleanup", () =>
 Assert("Oversized worker request rejected before launch", () =>
     BoundedWorkerProcess.Run(TestPeer(), new string('x', 256 * 1024 + 1), 10000).Status
         == WorkerProcessStatus.Failed);
+Assert("Supported brightness levels normalized", () =>
+    BrightnessPolicy.NormalizeLevels([100, 20, 20, -1, 101, 0]).SequenceEqual(new[] { 0, 20, 100 }));
+Assert("Quantization chooses lower level on tie", () =>
+    BrightnessPolicy.NearestLevel(35, [0, 30, 40, 100]) == 30);
+Assert("Out of range requested value clamped to supported level", () =>
+    BrightnessPolicy.NearestLevel(120, [10, 30, 90]) == 90);
+Assert("Smooth transition contains supported levels and reaches final", () =>
+{
+    int[] levels = [0, 20, 40, 60, 80, 100];
+    int[] steps = BrightnessPolicy.Transition(20, 93, levels, true);
+    return steps.Last() == 100 && steps.All(levels.Contains) && steps.SequenceEqual(steps.Distinct().Order());
+});
+Assert("Invalid starting read never writes", () =>
+{
+    using var b = new FakeBrightness(-1, [0, 50, 100]);
+    return !BrightnessPolicy.TryApply(b, 50, false, out _, out _, _ => { }) && b.Writes.Count == 0;
+});
+Assert("Already applied supported level avoids redundant writes", () =>
+{
+    using var b = new FakeBrightness(40, [20, 40, 60]);
+    return BrightnessPolicy.TryApply(b, 42, true, out int applied, out _, _ => { }) &&
+        applied == 40 && b.Writes.Count == 0;
+});
+Assert("Quantized brightness records actual verified level", () =>
+{
+    using var b = new FakeBrightness(20, [20, 40, 60]);
+    return BrightnessPolicy.TryApply(b, 43, false, out int applied, out _, _ => { }) &&
+        applied == 40 && b.Writes.SequenceEqual(new[] { 40 });
+});
+Assert("Driver success without changed brightness fails verification", () =>
+{
+    using var b = new FakeBrightness(20, [20, 40, 60]) { IgnoreWrites = true };
+    return !BrightnessPolicy.TryApply(b, 60, false, out int applied, out string? error, _ => { }) &&
+        applied == -1 && error is not null && b.Writes.Count == 1;
+});
+Assert("Write error stops transition without another write", () =>
+{
+    using var b = new FakeBrightness(20, [20, 40, 60, 80, 100]) { FailWrites = true };
+    return !BrightnessPolicy.TryApply(b, 100, true, out _, out _, _ => { }) && b.Writes.Count == 1;
+});
+Assert("Readback polling permits transient driver lag", () =>
+{
+    using var b = new FakeBrightness(20, [20, 40, 60]) { StaleReads = 2 };
+    return BrightnessPolicy.TryApply(b, 60, false, out int applied, out _, _ => { }) && applied == 60;
+});
 Console.WriteLine($"Reliability regression suite: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;
+
+internal sealed class FakeBrightness(int current, int[] levels) : IBrightnessBackend
+{
+    public string Name => "fake";
+    internal List<int> Writes { get; } = [];
+    internal bool IgnoreWrites { get; init; }
+    internal bool FailWrites { get; init; }
+    internal int StaleReads { get; set; }
+    private int _value = current;
+    private int _pending = current;
+    public bool TryRead(out BrightnessSnapshot? snapshot, out string? error)
+    {
+        if (Writes.Count > 0 && !IgnoreWrites && StaleReads-- <= 0) _value = _pending;
+        snapshot = new(_value, levels);
+        error = null;
+        return true;
+    }
+    public bool TryWrite(int level, out string? error)
+    {
+        Writes.Add(level);
+        _pending = level;
+        error = FailWrites ? "synthetic failure" : null;
+        return !FailWrites;
+    }
+    public void Dispose() { }
+}

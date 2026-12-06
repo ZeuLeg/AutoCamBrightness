@@ -11,5 +11,6 @@
     <Compile Include="../CameraControlTransaction.cs" Link="CameraControlTransaction.cs" />
     <Compile Include="../BoundedWorkerProcess.cs" Link="BoundedWorkerProcess.cs" />
     <Compile Include="../CameraDeadline.cs" Link="CameraDeadline.cs" />
+    <Compile Include="../BrightnessPolicy.cs" Link="BrightnessPolicy.cs" />
   </ItemGroup>
 </Project>

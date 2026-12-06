@@ -1,0 +1,94 @@
+namespace AutoCamBrightness;
+
+internal sealed record BrightnessSnapshot(int Current, int[] Levels);
+
+internal interface IBrightnessBackend : IDisposable
+{
+    string Name { get; }
+    bool TryRead(out BrightnessSnapshot? snapshot, out string? error);
+    bool TryWrite(int level, out string? error);
+}
+
+internal static class BrightnessPolicy
+{
+    internal static int[] NormalizeLevels(IEnumerable<int> values) =>
+        values.Where(v => v is >= 0 and <= 100).Distinct().Order().ToArray();
+
+    internal static bool IsValid(BrightnessSnapshot? snapshot) =>
+        snapshot is { Current: >= 0 and <= 100 } &&
+        snapshot.Levels.Length > 0 && snapshot.Levels.Contains(snapshot.Current) &&
+        snapshot.Levels.All(v => v is >= 0 and <= 100);
+
+    internal static int NearestLevel(int target, int[] levels)
+    {
+        target = Math.Clamp(target, 0, 100);
+        return levels.OrderBy(level => Math.Abs(level - target)).ThenBy(level => level).First();
+    }
+
+    internal static int[] Transition(int current, int target, int[] levels, bool smooth)
+    {
+        int final = NearestLevel(target, levels);
+        if (current == final) return [];
+        if (!smooth || Math.Abs(final - current) < 6) return [final];
+
+        int steps = Math.Clamp(Math.Abs(final - current) / 5, 3, 10);
+        var result = new List<int>();
+        int previous = current;
+        for (int i = 1; i <= steps; i++)
+        {
+            int next = i == steps ? final :
+                NearestLevel((int)Math.Round(current + (final - current) * (double)i / steps), levels);
+            if (next != previous)
+            {
+                result.Add(next);
+                previous = next;
+            }
+        }
+        return result.ToArray();
+    }
+
+    // Keep the same backend for the entire transaction, including readback.
+    // Never write via another API after an attempt may have changed the panel.
+    internal static bool TryApply(IBrightnessBackend backend, int requested, bool smooth,
+        out int applied, out string? error, Action<int>? delay = null)
+    {
+        applied = -1;
+        if (!backend.TryRead(out var initial, out error) || !IsValid(initial))
+        {
+            error ??= "Invalid brightness readback or supported levels.";
+            return false;
+        }
+        var snapshot = initial!;
+        int target = NearestLevel(requested, snapshot.Levels);
+        int[] steps = Transition(snapshot.Current, requested, snapshot.Levels, smooth);
+        delay ??= Thread.Sleep;
+        for (int i = 0; i < steps.Length; i++)
+        {
+            if (!backend.TryWrite(steps[i], out error))
+            {
+                error ??= "Brightness write failed; the display state may have changed.";
+                return false;
+            }
+            if (i < steps.Length - 1) delay(35);
+        }
+        if (steps.Length == 0)
+        {
+            applied = snapshot.Current;
+            error = null;
+            return true;
+        }
+
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            if (backend.TryRead(out var actual, out error) && IsValid(actual) && actual!.Current == target)
+            {
+                applied = actual.Current;
+                error = null;
+                return true;
+            }
+            if (attempt < 4) delay(100);
+        }
+        error = $"Requested supported brightness {target}% could not be verified; the display may have changed.";
+        return false;
+    }
+}

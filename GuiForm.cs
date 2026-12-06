@@ -320,8 +320,16 @@ internal sealed class GuiForm : Form
         {
             if (_suppressEvents) return;
             int val = _trkLiveBrightness.Value;
-            _lblLiveBrightnessVal.Text = I18n.IsTr ? $"%{val}" : $"{val}%";
-            BrightnessController.TrySetBrightness(val, null, smooth: false, out _);
+            if (BrightnessController.TrySetBrightness(val, null, smooth: false, out int applied, out string? error))
+            {
+                _lblLiveBrightnessVal.Text = I18n.IsTr ? $"%{applied}" : $"{applied}%";
+            }
+            else
+            {
+                _lblLiveBrightnessVal.Text = "--%";
+                _lblHeadline.Text = I18n.T("Brightness could not be verified.", "Parlaklık doğrulanamadı.");
+                _lblMetrics.Text = error ?? "";
+            }
         };
 
         sliderPanel.Controls.Add(_trkLiveBrightness, 0, 0);
@@ -592,10 +600,7 @@ internal sealed class GuiForm : Form
         _trkPointBrightness.Scroll += (_, _) =>
         {
             _numPointBrightness.Value = _trkPointBrightness.Value;
-            if (_chkLivePreviewOnDrag.Checked && !_suppressEvents)
-            {
-                BrightnessController.TrySetBrightness(_trkPointBrightness.Value, null, smooth: false, out _);
-            }
+            // ValueChanged handles live preview once, not twice per slider event.
         };
 
         _numPointBrightness.ValueChanged += (_, _) =>
@@ -607,7 +612,14 @@ internal sealed class GuiForm : Form
             }
             if (_chkLivePreviewOnDrag.Checked && !_suppressEvents)
             {
-                BrightnessController.TrySetBrightness(v, null, smooth: false, out _);
+                if (!BrightnessController.TrySetBrightness(v, null, smooth: false, out int applied, out string? previewError))
+                {
+                    _lblCalibHint.Text = previewError ?? I18n.T("Brightness not verified.", "Parlaklık doğrulanamadı.");
+                }
+                else
+                {
+                    _lblCalibHint.Text = I18n.T($"Preview brightness: {applied}%", $"Önizleme parlaklığı: %{applied}");
+                }
             }
         };
 
@@ -1502,7 +1514,7 @@ internal sealed class GuiForm : Form
                 m);
         }
 
-        if (!BrightnessController.TrySetBrightness(target, gotCur ? cur : null, config.SmoothTransition, out string? setErr))
+        if (!BrightnessController.TrySetBrightness(target, gotCur ? cur : null, config.SmoothTransition, out int applied, out string? setErr))
         {
             return (
                 I18n.T("Error: Failed to apply screen brightness.", "Hata: Parlaklık uygulanamadı."),
@@ -1510,12 +1522,13 @@ internal sealed class GuiForm : Form
                 m);
         }
 
-        Program.RecordAppliedBrightness(target);
-        Program.WriteLogEntry(config, $"[OK] Trigger=gui-button | Mode={config.Mode} | EffectiveY={m.EffectiveY:F1} (~{m.EstimatedLux:F1} Lux) | Brightness: {cur}% -> {target}% | Elapsed={m.ElapsedMs}ms");
+        Program.RecordAppliedBrightness(applied);
+        string appliedStr = I18n.IsTr ? $"%{applied}" : $"{applied}%";
+        Program.WriteLogEntry(config, $"[OK] Trigger=gui-button | Mode={config.Mode} | EffectiveY={m.EffectiveY:F1} (~{m.EstimatedLux:F1} Lux) | Brightness: {cur}% -> {applied}% | Requested={target}% | Elapsed={m.ElapsedMs}ms");
         return (
             I18n.T(
-                $"Screen Brightness Adjusted: {fromStr} → {toStr}",
-                $"Ekran Parlaklığı {fromStr} → {toStr} Olarak Ayarlandı"),
+                $"Screen Brightness Verified: {fromStr} → {appliedStr}",
+                $"Ekran Parlaklığı {fromStr} → {appliedStr} Olarak Doğrulandı"),
             details,
             m);
     }

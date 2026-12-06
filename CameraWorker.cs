@@ -32,8 +32,9 @@ internal static class CameraWorker
         // Support both apphost/self-contained and dotnet application.dll.
         if (Path.GetFileNameWithoutExtension(exe).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
         {
-            string assembly = typeof(CameraWorker).Assembly.Location;
-            if (string.IsNullOrWhiteSpace(assembly)) return Failure();
+            string assembly = Path.Combine(AppContext.BaseDirectory,
+                typeof(CameraWorker).Assembly.GetName().Name + ".dll");
+            if (!File.Exists(assembly)) return Failure();
             start.ArgumentList.Add(assembly);
         }
         start.ArgumentList.Add(Argument);

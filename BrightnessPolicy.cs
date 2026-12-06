@@ -11,6 +11,11 @@ internal interface IBrightnessBackend : IDisposable
 
 internal static class BrightnessPolicy
 {
+    // Some WMI providers complete InvokeMethod without output parameters.
+    // Missing output is not verified success: the caller must still read back.
+    internal static bool CanVerifyWmiWrite(object? status) =>
+        status is null || status is uint value && value == 0;
+
     internal static int[] NormalizeLevels(IEnumerable<int> values) =>
         values.Where(v => v is >= 0 and <= 100).Distinct().Order().ToArray();
 

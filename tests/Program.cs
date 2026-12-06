@@ -390,6 +390,10 @@ Assert("UTF8 BOM input remains readable", () => InTempDirectory(path =>
     File.WriteAllText(path, "{\"Number\":7,\"Text\":\"BOM\"}", new UTF8Encoding(true));
     return AtomicJsonFile.Read<TestDocument>(path)?.Value.Number == 7;
 }));
+Assert("Missing WMI output permits mandatory readback", () => BrightnessPolicy.CanVerifyWmiWrite(null));
+Assert("WMI explicit success permits readback", () => BrightnessPolicy.CanVerifyWmiWrite(0u));
+Assert("WMI explicit error or unexpected status type fails", () =>
+    !BrightnessPolicy.CanVerifyWmiWrite(1u) && !BrightnessPolicy.CanVerifyWmiWrite("0"));
 Console.WriteLine($"Reliability regression suite: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;
 

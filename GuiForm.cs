@@ -1594,17 +1594,13 @@ internal sealed class GuiForm : Form
     {
         bool mainExists = TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.MainTaskName);
 
-        // If user moved the exe to a different folder after installing the task, auto-heal the registered path
+        // Opening a portable build or another checkout must not silently
+        // redirect a task installed by an existing copy.
         if (mainExists && !TaskSchedulerHelper.IsTaskPointingToCurrentExe(TaskSchedulerHelper.MainTaskName))
         {
-            if (TaskSchedulerHelper.InstallMainTask(out _))
-            {
-                TaskSchedulerHelper.ApplyPeriodicTask(_config, out _);
-                RefreshTaskStatusBadge();
-                _lblHeadline.Text = I18n.T(
-                    "Auto-updated scheduled task path to match new executable location.",
-                    "Uygulama taşındığı için otomatik görev yolu yeni konuma güncellendi.");
-            }
+            _lblHeadline.Text = I18n.T(
+                "A scheduled task points to another executable. Apply scheduling settings explicitly to update it.",
+                "Zamanlanmış görev başka bir uygulama konumunu kullanıyor. Güncellemek için zamanlama ayarlarını açıkça uygula.");
             return;
         }
 

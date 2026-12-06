@@ -120,8 +120,10 @@ internal sealed class WmiBrightnessBackend : IBrightnessBackend
             parameters["Timeout"] = 0u;
             parameters["Brightness"] = (byte)level;
             using var result = monitor.InvokeMethod("WmiSetBrightness", parameters, null);
-            if (result?["ReturnValue"] is uint status && status == 0) return true;
-            error = $"WmiSetBrightness failed (return value {result?["ReturnValue"] ?? "unknown"}).";
+            object? status = result?.Properties.Cast<PropertyData>()
+                .FirstOrDefault(p => p.Name.Equals("ReturnValue", StringComparison.OrdinalIgnoreCase))?.Value;
+            if (BrightnessPolicy.CanVerifyWmiWrite(status)) return true;
+            error = $"WmiSetBrightness failed (return value {status}).";
             return false;
         }
         catch (Exception ex) when (ExpectedException(ex))

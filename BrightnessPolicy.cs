@@ -98,7 +98,7 @@ internal static class BrightnessPolicy
 
     internal static bool TryApply(IBrightnessBackend backend, int requested, BrightnessTransitionMode mode,
         out int applied, out string? error, Action<int>? delay = null,
-        Action? checkDeadline = null, int? expectedInitial = null)
+        Action? checkDeadline = null, int? expectedInitial = null, int maximumTarget = 100)
     {
         applied = -1;
         checkDeadline?.Invoke();
@@ -113,8 +113,16 @@ internal static class BrightnessPolicy
             error = "Brightness changed after measurement; adjustment cancelled.";
             return false;
         }
-        int target = NearestLevel(requested, snapshot.Levels);
-        var steps = Plan(snapshot.Current, requested, snapshot.Levels, mode);
+        int[] allowedTargets = snapshot.Levels.Where(v => v <= maximumTarget).ToArray();
+        if (allowedTargets.Length == 0)
+        {
+            error = "No supported brightness level within the power limit.";
+            return false;
+        }
+        int target = NearestLevel(Math.Min(requested, maximumTarget), allowedTargets);
+        // Descending from above the ceiling may pass through higher levels,
+        // but never increases towards them.
+        var steps = Plan(snapshot.Current, target, snapshot.Levels, mode);
         bool gradual = mode is BrightnessTransitionMode.Natural or BrightnessTransitionMode.Subtle;
         var clock = System.Diagnostics.Stopwatch.StartNew();
         int previous = snapshot.Current;

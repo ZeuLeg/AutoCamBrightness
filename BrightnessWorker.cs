@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace AutoCamBrightness;
 
-internal sealed record BrightnessRequest(bool Write, int Target, BrightnessTransitionMode Mode, int? Expected, long Deadline);
+internal sealed record BrightnessRequest(bool Write, int Target, BrightnessTransitionMode Mode, int? Expected, long Deadline, PowerConstraint? Power = null);
 internal sealed record BrightnessReply(bool Ok, int Applied, string? Backend, int[]? Levels, string? Error);
 
 internal static class BrightnessWorker
@@ -12,7 +12,7 @@ internal static class BrightnessWorker
     internal const string Argument = "--brightness-worker";
     private static BrightnessReply Failure(string error) => new(false, -1, null, null, error);
 
-    internal static BrightnessReply Execute(bool write, int target, BrightnessTransitionMode mode, int? expected)
+    internal static BrightnessReply Execute(bool write, int target, BrightnessTransitionMode mode, int? expected, PowerConstraint? power = null)
     {
         int timeout = !write ? 5000 : mode is BrightnessTransitionMode.Natural or BrightnessTransitionMode.Subtle ? 40000 : 10000;
         string? exe = Environment.ProcessPath;
@@ -26,7 +26,7 @@ internal static class BrightnessWorker
         }
         start.ArgumentList.Add(Argument);
         string request = JsonSerializer.Serialize(new BrightnessRequest(write, target, mode, expected,
-            CameraDeadline.After(timeout - 500).ExpiresAt));
+            CameraDeadline.After(timeout - 500).ExpiresAt, power));
         var result = BoundedWorkerProcess.Run(start, request, timeout);
         if (result.Status == WorkerProcessStatus.TimedOut)
             return Failure(I18n.T("Brightness operation timed out. An in-flight driver call may still change the display.",
@@ -47,9 +47,11 @@ internal static class BrightnessWorker
             if (string.IsNullOrWhiteSpace(json) || json.Length > 4096) return 2;
             var request = JsonSerializer.Deserialize<BrightnessRequest>(json);
             if (request is null || !Enum.IsDefined(request.Mode) || request.Deadline - Environment.TickCount64 is <= 0 or > 40000 ||
-                request.Target is < 0 or > 100 || request.Expected is < 0 or > 100) return 2;
+                request.Target is < 0 or > 100 || request.Expected is < 0 or > 100 ||
+                request.Power is { Ceiling: < 0 or > 100 }) return 2;
             reply = BrightnessController.ExecuteInWorker(request);
         }
+        catch (PowerChangedException) { reply = Failure("Power status changed; automatic adjustment stopped."); }
         catch (OperationCanceledException) { reply = Failure("Brightness deadline expired; display state may have changed."); }
         catch (Exception ex) when (ex is not OutOfMemoryException) { reply = Failure($"Brightness worker failed ({ex.GetType().Name})."); }
         try

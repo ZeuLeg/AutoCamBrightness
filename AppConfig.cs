@@ -63,6 +63,11 @@ public sealed class AppConfig
     public int MinBrightness { get; set; } = 10;
     public int MaxBrightness { get; set; } = 100;
     public int MinChangeThreshold { get; set; } = 2;
+    public BatteryBrightnessMode BatteryMode { get; set; } = BatteryBrightnessMode.Eco;
+    public int BatteryMaxBrightness { get; set; } = 40;
+    public EnergySaverBrightnessMode EnergySaverMode { get; set; } = EnergySaverBrightnessMode.Pause;
+    internal PowerDecision DecidePower(PowerSnapshot power) =>
+        PowerPolicy.Decide(power, BatteryMode, BatteryMaxBrightness, EnergySaverMode);
     public bool SmoothTransition { get; set; } = true;
     public BrightnessTransitionMode TransitionMode { get; set; } = BrightnessTransitionMode.Natural;
     [JsonIgnore]
@@ -175,6 +180,9 @@ public sealed class AppConfig
         MinBrightness = Math.Clamp(MinBrightness, 0, 100);
         MaxBrightness = Math.Clamp(MaxBrightness, MinBrightness, 100);
         MinChangeThreshold = Math.Clamp(MinChangeThreshold, 0, 25);
+        if (!Enum.IsDefined(BatteryMode) || !Enum.IsDefined(EnergySaverMode))
+            throw new JsonException("Unknown power management mode.");
+        BatteryMaxBrightness = Math.Clamp(BatteryMaxBrightness, 1, 100);
         WakeDelayMs = Math.Clamp(WakeDelayMs, 0, 15000);
         CooldownSeconds = Math.Clamp(CooldownSeconds, 0, 300);
         PeriodicIntervalMinutes = Math.Clamp(PeriodicIntervalMinutes, 1, 240);

@@ -32,9 +32,12 @@ internal sealed class GuiForm : Form
     private TrackBar _trkLiveBrightness = null!;
     private Label _lblLiveBrightnessVal = null!;
     private GroupBox _grpIntegration = null!;
+    private CheckBox _chkQuickStartupWake = null!;
+    private CheckBox _chkQuickPeriodic = null!;
+    private NumericUpDown _numQuickMinutes = null!;
+    private Label _lblQuickMinutesSuffix = null!;
+    private Button _btnApplySchedule = null!;
     private Label _lblTaskBadge = null!;
-    private Button _btnInstallTasks = null!;
-    private Button _btnUninstallTasks = null!;
     private Button _btnCreateHotkey = null!;
     private Label _lblFooter = null!;
 
@@ -224,12 +227,12 @@ internal sealed class GuiForm : Form
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 60F));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40F));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54F));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 10F));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 52F));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 8F));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 86F));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 86F));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 80F));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 134F));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28F));
 
         _btnAutoAdjust = new Button
         {
@@ -328,64 +331,109 @@ internal sealed class GuiForm : Form
         _grpIntegration = new GroupBox
         {
             Dock = DockStyle.Fill,
-            Padding = new Padding(10, 6, 10, 6)
+            Padding = new Padding(12, 6, 12, 6)
         };
         var integLayout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 2
+            ColumnCount = 2,
+            RowCount = 3
         };
-        integLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 22F));
+        integLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        integLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 175F));
+        integLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32F));
+        integLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36F));
         integLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+        _chkQuickStartupWake = new CheckBox
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = false
+        };
+
+        _btnCreateHotkey = new Button
+        {
+            Dock = DockStyle.Fill,
+            Margin = new Padding(6, 2, 0, 2),
+            Cursor = Cursors.Hand
+        };
+        _btnCreateHotkey.Click += (_, _) => CreateHotkeyFromGui();
+
+        var periodicRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0)
+        };
+
+        _chkQuickPeriodic = new CheckBox
+        {
+            AutoSize = true,
+            Margin = new Padding(0, 7, 4, 0)
+        };
+        _numQuickMinutes = new NumericUpDown
+        {
+            Minimum = 1,
+            Maximum = 240,
+            Value = 5,
+            Width = 62,
+            Margin = new Padding(2, 5, 6, 0)
+        };
+        _lblQuickMinutesSuffix = new Label
+        {
+            AutoSize = true,
+            Margin = new Padding(0, 8, 0, 0)
+        };
+
+        _chkQuickPeriodic.CheckedChanged += (_, _) =>
+        {
+            _numQuickMinutes.Enabled = _chkQuickPeriodic.Checked;
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            _chkPeriodicEnabled.Checked = _chkQuickPeriodic.Checked;
+            UpdatePeriodicControlsEnabled();
+            _suppressEvents = false;
+        };
+
+        _numQuickMinutes.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            _numPeriodicInterval.Value = _numQuickMinutes.Value;
+            _suppressEvents = false;
+        };
+
+        periodicRow.Controls.Add(_chkQuickPeriodic);
+        periodicRow.Controls.Add(_numQuickMinutes);
+        periodicRow.Controls.Add(_lblQuickMinutesSuffix);
+
+        _btnApplySchedule = new Button
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Color.FromArgb(36, 132, 84),
+            ForeColor = Color.White,
+            FlatStyle = FlatStyle.Flat,
+            Font = new Font("Segoe UI Semibold", 9F, FontStyle.Bold),
+            Margin = new Padding(6, 3, 0, 3),
+            Cursor = Cursors.Hand
+        };
+        _btnApplySchedule.FlatAppearance.BorderSize = 0;
+        _btnApplySchedule.Click += (_, _) => ApplyQuickScheduleSettings();
 
         _lblTaskBadge = new Label
         {
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
-            Font = new Font("Segoe UI Semibold", 8.75F, FontStyle.Bold)
+            Font = new Font("Segoe UI Semibold", 8.5F, FontStyle.Bold)
         };
 
-        var integBtns = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false
-        };
-
-        _btnInstallTasks = new Button
-        {
-            Width = 175,
-            Height = 28,
-            Margin = new Padding(0, 2, 8, 0),
-            Cursor = Cursors.Hand
-        };
-        _btnInstallTasks.Click += (_, _) => InstallTasksFromGui();
-
-        _btnUninstallTasks = new Button
-        {
-            Width = 140,
-            Height = 28,
-            Margin = new Padding(0, 2, 8, 0),
-            Cursor = Cursors.Hand
-        };
-        _btnUninstallTasks.Click += (_, _) => UninstallTasksFromGui();
-
-        _btnCreateHotkey = new Button
-        {
-            Width = 195,
-            Height = 28,
-            Margin = new Padding(0, 2, 0, 0),
-            Cursor = Cursors.Hand
-        };
-        _btnCreateHotkey.Click += (_, _) => CreateHotkeyFromGui();
-
-        integBtns.Controls.Add(_btnInstallTasks);
-        integBtns.Controls.Add(_btnUninstallTasks);
-        integBtns.Controls.Add(_btnCreateHotkey);
-
-        integLayout.Controls.Add(_lblTaskBadge, 0, 0);
-        integLayout.Controls.Add(integBtns, 0, 1);
+        integLayout.Controls.Add(_chkQuickStartupWake, 0, 0);
+        integLayout.Controls.Add(_btnCreateHotkey, 1, 0);
+        integLayout.Controls.Add(periodicRow, 0, 1);
+        integLayout.Controls.Add(_btnApplySchedule, 1, 1);
+        integLayout.SetColumnSpan(_lblTaskBadge, 2);
+        integLayout.Controls.Add(_lblTaskBadge, 0, 2);
         _grpIntegration.Controls.Add(integLayout);
 
         _lblFooter = new Label
@@ -910,10 +958,14 @@ internal sealed class GuiForm : Form
                 "Sensor luminance, estimated lux, and calculated brightness appear here after measurement.\nUse the 'Manual Calibration' tab to customize the brightness curve for your room.",
                 "Aktif kalibrasyon modu ve sensör detayları ölçüm sonrasında burada gösterilir.\nOdaya göre ince ayar yapmak için üstteki 'Manuel Kalibrasyon' sekmesini kullanabilirsiniz.");
             _grpManualSlider.Text = I18n.T("Live Screen Brightness Slider", "Anlık Manuel Ekran Parlaklığı Kontrolü");
-            _grpIntegration.Text = I18n.T("One-Click Automation & Shortcut Setup", "Tek Tıkla Otomatik Görev ve Kısayol Kurulumu");
-            _btnInstallTasks.Text = I18n.T("Install / Update Auto Task", "Otomatik Görevi Kur / Güncelle");
-            _btnUninstallTasks.Text = I18n.T("Remove Auto Task", "Otomatik Görevi Kaldır");
-            _btnCreateHotkey.Text = I18n.T("Add Ctrl+Alt+B Hotkey", "Ctrl+Alt+B Kısayolu Oluştur");
+            _grpIntegration.Text = I18n.T("Automatic Adjustment & Schedule Options", "Otomatik Ayarlama ve Zamanlama Seçenekleri");
+            _chkQuickStartupWake.Text = I18n.T(
+                "Auto-adjust at PC startup & wake from sleep/hibernate",
+                "Bilgisayar açılışında ve uykudan / hazırda beklemeden uyanınca otomatik ayarla");
+            _chkQuickPeriodic.Text = I18n.T("Auto-adjust every", "Her");
+            _lblQuickMinutesSuffix.Text = I18n.T("minutes while PC is in use", "dakikada bir ortamı ölçüp otomatik ayarla");
+            _btnApplySchedule.Text = I18n.T("Save Auto Schedule", "Otomatik Ayarı Uygula");
+            _btnCreateHotkey.Text = I18n.T("Add Ctrl+Alt+B Hotkey", "Ctrl+Alt+B Kısayolu");
             RefreshTaskStatusBadge();
             _lblFooter.Text = I18n.T(
                 "Tip: Closing this window exits completely (zero background usage). Hotkey: Ctrl + Alt + B",
@@ -1034,6 +1086,10 @@ internal sealed class GuiForm : Form
             _numCooldown.Value = Math.Clamp(_config.CooldownSeconds, 0, 300);
             _chkPeriodicEnabled.Checked = _config.PeriodicEnabled;
             _numPeriodicInterval.Value = Math.Clamp(_config.PeriodicIntervalMinutes, 1, 240);
+            _chkQuickPeriodic.Checked = _config.PeriodicEnabled;
+            _numQuickMinutes.Value = Math.Clamp(_config.PeriodicIntervalMinutes, 1, 240);
+            _numQuickMinutes.Enabled = _config.PeriodicEnabled;
+            _chkQuickStartupWake.Checked = TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.MainTaskName);
             _chkPeriodicPauseBattery.Checked = _config.PeriodicPauseOnBattery;
             _numIdleSkip.Value = Math.Clamp(_config.PeriodicSkipWhenIdleMinutes, 0, 240);
             _chkRespectOverride.Checked = _config.RespectManualOverride;
@@ -1238,6 +1294,13 @@ internal sealed class GuiForm : Form
         _numIdleSkip.Enabled = on;
         _chkRespectOverride.Enabled = on;
         _numOverridePause.Enabled = on && _chkRespectOverride.Checked;
+        if (!_suppressEvents)
+        {
+            _suppressEvents = true;
+            _chkQuickPeriodic.Checked = on;
+            _numQuickMinutes.Enabled = on;
+            _suppressEvents = false;
+        }
     }
 
     private void SaveAdvancedSettings(bool applySchedule = true)
@@ -1249,6 +1312,11 @@ internal sealed class GuiForm : Form
 
         _config.PeriodicEnabled = _chkPeriodicEnabled.Checked;
         _config.PeriodicIntervalMinutes = (int)_numPeriodicInterval.Value;
+        _suppressEvents = true;
+        _chkQuickPeriodic.Checked = _config.PeriodicEnabled;
+        _numQuickMinutes.Value = _config.PeriodicIntervalMinutes;
+        _numQuickMinutes.Enabled = _config.PeriodicEnabled;
+        _suppressEvents = false;
         _config.PeriodicPauseOnBattery = _chkPeriodicPauseBattery.Checked;
         _config.PeriodicSkipWhenIdleMinutes = (int)_numIdleSkip.Value;
         _config.RespectManualOverride = _chkRespectOverride.Checked;
@@ -1524,15 +1592,62 @@ internal sealed class GuiForm : Form
         bool mainOn = TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.MainTaskName);
         bool perOn = TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.PeriodicTaskName);
 
-        _lblTaskBadge.ForeColor = mainOn ? Color.FromArgb(26, 125, 70) : Color.FromArgb(160, 95, 20);
+        bool prevSuppress = _suppressEvents;
+        _suppressEvents = true;
+        _chkQuickStartupWake.Checked = mainOn;
+        _suppressEvents = prevSuppress;
+
+        _lblTaskBadge.ForeColor = (mainOn || perOn) ? Color.FromArgb(26, 125, 70) : Color.FromArgb(160, 95, 20);
         string mainTxt = mainOn
-            ? I18n.T("Startup/Wake Task: Active", "Açılış/Uyku Görevi: Aktif")
-            : I18n.T("Startup/Wake Task: Not Installed", "Açılış/Uyku Görevi: Kurulu Değil");
+            ? I18n.T("Startup/Wake: Active", "Açılış/Uyku: Aktif")
+            : I18n.T("Startup/Wake: Off", "Açılış/Uyku: Kapalı");
         string perTxt = perOn
-            ? I18n.T($"Periodic: Every {_config.PeriodicIntervalMinutes} min", $"Periyodik: Her {_config.PeriodicIntervalMinutes} dk")
+            ? I18n.T($"Periodic: Every {_config.PeriodicIntervalMinutes} min", $"Periyodik: Her {_config.PeriodicIntervalMinutes} dk'da bir")
             : I18n.T("Periodic: Off", "Periyodik: Kapalı");
 
         _lblTaskBadge.Text = $"{mainTxt}   |   {perTxt}";
+    }
+
+    private void ApplyQuickScheduleSettings()
+    {
+        bool wantStartup = _chkQuickStartupWake.Checked;
+        _config.PeriodicEnabled = _chkQuickPeriodic.Checked;
+        _config.PeriodicIntervalMinutes = (int)_numQuickMinutes.Value;
+
+        _suppressEvents = true;
+        _chkPeriodicEnabled.Checked = _config.PeriodicEnabled;
+        _numPeriodicInterval.Value = _config.PeriodicIntervalMinutes;
+        UpdatePeriodicControlsEnabled();
+        _suppressEvents = false;
+
+        _config.Save();
+
+        bool okMain = true;
+        string? err1 = null;
+        if (wantStartup)
+        {
+            okMain = TaskSchedulerHelper.InstallMainTask(out err1);
+        }
+        else if (TaskSchedulerHelper.TaskExists(TaskSchedulerHelper.MainTaskName))
+        {
+            okMain = TaskSchedulerHelper.DeleteTask(TaskSchedulerHelper.MainTaskName, out err1);
+        }
+
+        bool okPer = TaskSchedulerHelper.ApplyPeriodicTask(_config, out string? err2);
+        RefreshTaskStatusBadge();
+
+        if (okMain && okPer)
+        {
+            _lblHeadline.Text = I18n.T(
+                "Automatic schedule settings saved and applied.",
+                "Otomatik zamanlama ayarları kaydedildi ve uygulandı.");
+        }
+        else
+        {
+            _lblHeadline.Text = I18n.T(
+                $"Schedule update error: {err1 ?? err2}",
+                $"Zamanlama güncelleme hatası: {err1 ?? err2}");
+        }
     }
 
     private void InstallTasksFromGui()
@@ -1553,16 +1668,6 @@ internal sealed class GuiForm : Form
                 $"Task setup error: {err1 ?? err2}",
                 $"Görev kurulum hatası: {err1 ?? err2}");
         }
-    }
-
-    private void UninstallTasksFromGui()
-    {
-        TaskSchedulerHelper.DeleteTask(TaskSchedulerHelper.MainTaskName, out _);
-        TaskSchedulerHelper.DeleteTask(TaskSchedulerHelper.PeriodicTaskName, out _);
-        RefreshTaskStatusBadge();
-        _lblHeadline.Text = I18n.T(
-            "All AutoCamBrightness scheduled tasks have been removed.",
-            "Tüm AutoCamBrightness zamanlanmış görevleri kaldırıldı.");
     }
 
     private void CreateHotkeyFromGui()

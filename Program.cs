@@ -1,0 +1,445 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+
+namespace AutoCamBrightness;
+
+/// <summary>Small persisted runtime state (cooldown + manual override tracking).</summary>
+internal sealed class RunState
+{
+    public long LastRunUnixMs { get; set; }
+    public int LastAppliedBrightness { get; set; } = -1;
+    public long ManualOverrideUntilUnixMs { get; set; }
+
+    private static string FilePath => Path.Combine(AppContext.BaseDirectory, "state.json");
+
+    public static RunState Load()
+    {
+        try
+        {
+            if (File.Exists(FilePath))
+            {
+                return JsonSerializer.Deserialize<RunState>(File.ReadAllText(FilePath)) ?? new RunState();
+            }
+        }
+        catch
+        {
+            // Corrupt state is harmless; start fresh
+        }
+        return new RunState();
+    }
+
+    public void Save()
+    {
+        try
+        {
+            File.WriteAllText(FilePath, JsonSerializer.Serialize(this));
+        }
+        catch
+        {
+            // Ignore write errors
+        }
+    }
+}
+
+internal static class Program
+{
+    private const int ATTACH_PARENT_PROCESS = -1;
+    private const int ManualChangeTolerance = 3;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AttachConsole(int dwProcessId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll")]
+    private static extern bool CloseDesktop(IntPtr hDesktop);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    private static long NowMs => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        var config = AppConfig.LoadOrCreate();
+
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i].Equals("--lang", StringComparison.OrdinalIgnoreCase))
+            {
+                I18n.ApplyLanguageSetting(args[i + 1]);
+                break;
+            }
+        }
+
+        bool Has(string flag) => args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
+
+        if (Has("--help") || Has("-h") || Has("/?"))
+        {
+            AttachParentConsoleIfNeeded();
+            PrintHelp();
+            return 0;
+        }
+
+        if (Has("--install-task"))
+        {
+            AttachParentConsoleIfNeeded();
+            return InstallTasks(config);
+        }
+
+        if (Has("--uninstall-task"))
+        {
+            AttachParentConsoleIfNeeded();
+            return UninstallTasks();
+        }
+
+        if (args.Length == 0 || Has("--gui") || Has("--panel"))
+        {
+            System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.SystemAware);
+            System.Windows.Forms.Application.EnableVisualStyles();
+            System.Windows.Forms.Application.SetCompatibleTextRenderingDefault(false);
+            System.Windows.Forms.Application.Run(new GuiForm(config));
+            return 0;
+        }
+
+        bool isPeriodic = Has("--periodic");
+        bool isAuto = isPeriodic || Has("--auto");
+        bool isDryRun = Has("--dry-run");
+        bool isVerbose = isDryRun || Has("--test") || Has("--verbose") || Has("-v");
+
+        string triggerReason = isPeriodic ? "periodic" : isAuto ? "auto" : Has("--now") ? "hotkey-now" : "manual";
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i].Equals("--reason", StringComparison.OrdinalIgnoreCase))
+            {
+                triggerReason = args[i + 1];
+                break;
+            }
+        }
+
+        if (isVerbose)
+        {
+            AttachParentConsoleIfNeeded();
+        }
+
+        using var mutex = new Mutex(initiallyOwned: true, "Local\\AutoCamBrightness_SingleInstance", out bool createdNew);
+        if (!createdNew)
+        {
+            WriteVerbose(isVerbose, I18n.T(
+                "Another AutoCamBrightness instance is already running; exiting.",
+                "Başka bir AutoCamBrightness örneği şu anda çalışıyor, çıkılıyor."));
+            return 0;
+        }
+
+        var state = RunState.Load();
+
+        if (isAuto && config.CooldownSeconds > 0)
+        {
+            long elapsed = NowMs - state.LastRunUnixMs;
+            if (elapsed >= 0 && elapsed < config.CooldownSeconds * 1000L)
+            {
+                Log(config, $"[SKIP] Cooldown ({config.CooldownSeconds}s) | Trigger={triggerReason}");
+                return 0;
+            }
+        }
+
+        if (isPeriodic && !PassesPeriodicGuards(config, state))
+        {
+            return 0;
+        }
+
+        // Logon / wake / manual triggers start fresh: clear any manual override pause
+        if (!isPeriodic && !isDryRun && state.ManualOverrideUntilUnixMs != 0)
+        {
+            state.ManualOverrideUntilUnixMs = 0;
+            state.Save();
+        }
+
+        if (isAuto && !isPeriodic && config.WakeDelayMs > 0)
+        {
+            Thread.Sleep(config.WakeDelayMs);
+        }
+
+        if (!WebcamLightSensor.TryMeasure(config, out var measurement, out string? camError) || measurement is null)
+        {
+            string msg = I18n.T(
+                $"[ERR] Webcam measurement failed ({triggerReason}): {camError}",
+                $"[ERR] Webcam ölçümü başarısız ({triggerReason}): {camError}");
+            WriteVerbose(isVerbose, msg);
+            Log(config, msg);
+            return 2;
+        }
+
+        int targetBrightness = config.EvaluateTargetBrightness(measurement);
+        bool gotCurrent = BrightnessController.TryGetBrightness(out int currentBrightness, out string? getErr);
+
+        WriteVerbose(isVerbose, I18n.T(
+            $"Camera            : {measurement.CameraName} ({measurement.Width}x{measurement.Height})",
+            $"Kamera            : {measurement.CameraName} ({measurement.Width}x{measurement.Height})"));
+        WriteVerbose(isVerbose, I18n.T(
+            $"Exposure Mode     : {(measurement.UsedManualExposure ? $"Fixed Manual ({measurement.ExposureValue})" : $"Auto AE ({measurement.ExposureValue?.ToString() ?? "N/A"})")}",
+            $"Pozlama Modu      : {(measurement.UsedManualExposure ? $"Sabit Manuel ({measurement.ExposureValue})" : $"Otomatik AE ({measurement.ExposureValue?.ToString() ?? "N/A"})")}"));
+        WriteVerbose(isVerbose, I18n.T(
+            $"Raw Luminance Y   : Avg={measurement.RawMeanY:F1} | Periphery={measurement.PeripheryMeanY:F1} | Center={measurement.CenterMeanY:F1} | Effective={measurement.EffectiveY:F1} (0..255)",
+            $"Ham Parlaklık Y   : Ort={measurement.RawMeanY:F1} | Çevre={measurement.PeripheryMeanY:F1} | Merkez={measurement.CenterMeanY:F1} | Efektif={measurement.EffectiveY:F1} (0..255)"));
+        WriteVerbose(isVerbose, I18n.T(
+            $"Noise / Shadows   : Noise={measurement.TemporalNoise:F2} | DarkPixels={measurement.DarkPixelRatio:P0}",
+            $"Gürültü / Karanlık: Noise={measurement.TemporalNoise:F2} | KoyuPiksel={measurement.DarkPixelRatio:P0}"));
+        WriteVerbose(isVerbose, I18n.T(
+            $"Estimated Light   : ~{measurement.EstimatedLux:F1} Lux  ({measurement.ElapsedMs} ms)",
+            $"Tahmini Işık      : ~{measurement.EstimatedLux:F1} Lux  ({measurement.ElapsedMs} ms)"));
+        WriteVerbose(isVerbose, I18n.T(
+            $"Current Brightness: {(gotCurrent ? $"{currentBrightness}%" : $"Unavailable ({getErr})")}",
+            $"Mevcut Parlaklık  : {(gotCurrent ? $"%{currentBrightness}" : $"Okunamadı ({getErr})")}"));
+        WriteVerbose(isVerbose, I18n.T(
+            $"Target Brightness : {targetBrightness}%",
+            $"Hedef Parlaklık   : %{targetBrightness}"));
+
+        if (isDryRun)
+        {
+            WriteVerbose(isVerbose, I18n.T(
+                "[DRY-RUN] Screen brightness was not modified.",
+                "[DRY-RUN] Ekran parlaklığı değiştirilmedi."));
+            return 0;
+        }
+
+        if (gotCurrent && Math.Abs(targetBrightness - currentBrightness) < config.MinChangeThreshold)
+        {
+            RecordApplied(state, currentBrightness);
+            WriteVerbose(isVerbose, I18n.T(
+                $"Brightness difference is below threshold ({currentBrightness}% -> {targetBrightness}%), unchanged.",
+                $"Parlaklık farkı eşik değerinden küçük (%{currentBrightness} -> %{targetBrightness}), değiştirilmedi."));
+            Log(config, $"[OK-NOCHANGE] Trigger={triggerReason} | EffectiveY={measurement.EffectiveY:F1} (~{measurement.EstimatedLux:F1} Lux) | Current={currentBrightness}% (Target={targetBrightness}%) | Elapsed={measurement.ElapsedMs}ms");
+            return 0;
+        }
+
+        if (!BrightnessController.TrySetBrightness(
+                targetBrightness,
+                gotCurrent ? currentBrightness : null,
+                config.SmoothTransition,
+                out string? setErr))
+        {
+            string errMsg = $"[ERR] SetBrightness failed ({triggerReason}): {setErr} | Target={targetBrightness}%";
+            WriteVerbose(isVerbose, errMsg);
+            Log(config, errMsg);
+            return 3;
+        }
+
+        RecordApplied(state, targetBrightness);
+        string fromStr = gotCurrent ? $"{currentBrightness}%" : "?";
+        WriteVerbose(isVerbose, I18n.T(
+            $"Success: Screen brightness adjusted {fromStr} -> {targetBrightness}%.",
+            $"Başarılı: Ekran parlaklığı {fromStr} -> %{targetBrightness} olarak ayarlandı."));
+        Log(config, $"[OK] Trigger={triggerReason} | Camera='{measurement.CameraName}' | EffectiveY={measurement.EffectiveY:F1} (~{measurement.EstimatedLux:F1} Lux) | Brightness: {fromStr} -> {targetBrightness}% | Elapsed={measurement.ElapsedMs}ms");
+        return 0;
+    }
+
+    /// <summary>
+    /// Periodic runs are skipped when the session is locked, the user is idle,
+    /// or the user has manually changed brightness since our last adjustment.
+    /// </summary>
+    private static bool PassesPeriodicGuards(AppConfig config, RunState state)
+    {
+        if (IsSessionLocked())
+        {
+            Log(config, "[SKIP] Periodic: session locked");
+            return false;
+        }
+
+        if (config.PeriodicSkipWhenIdleMinutes > 0)
+        {
+            double idleMin = GetIdleTime().TotalMinutes;
+            if (idleMin >= config.PeriodicSkipWhenIdleMinutes)
+            {
+                Log(config, $"[SKIP] Periodic: user idle {idleMin:F0} min");
+                return false;
+            }
+        }
+
+        if (!config.RespectManualOverride)
+        {
+            return true;
+        }
+
+        if (state.ManualOverrideUntilUnixMs > NowMs)
+        {
+            Log(config, "[SKIP] Periodic: manual brightness override pause active");
+            return false;
+        }
+
+        if (state.LastAppliedBrightness >= 0 &&
+            BrightnessController.TryGetBrightness(out int cur, out _) &&
+            Math.Abs(cur - state.LastAppliedBrightness) > ManualChangeTolerance)
+        {
+            state.ManualOverrideUntilUnixMs = NowMs + config.ManualOverridePauseMinutes * 60_000L;
+            state.LastAppliedBrightness = cur;
+            state.Save();
+            Log(config, $"[SKIP] Periodic: manual change detected ({cur}%), pausing {config.ManualOverridePauseMinutes} min");
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsSessionLocked()
+    {
+        IntPtr h = OpenInputDesktop(0, false, 0x0100 /* DESKTOP_SWITCHDESKTOP */);
+        if (h == IntPtr.Zero)
+        {
+            return true;
+        }
+        CloseDesktop(h);
+        return false;
+    }
+
+    private static TimeSpan GetIdleTime()
+    {
+        var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+        if (!GetLastInputInfo(ref info))
+        {
+            return TimeSpan.Zero;
+        }
+        uint idleMs = unchecked((uint)Environment.TickCount - info.dwTime);
+        return TimeSpan.FromMilliseconds(idleMs);
+    }
+
+    private static void RecordApplied(RunState state, int brightness)
+    {
+        state.LastRunUnixMs = NowMs;
+        state.LastAppliedBrightness = brightness;
+        state.Save();
+    }
+
+    /// <summary>Called by the GUI after it applies an automatic adjustment.</summary>
+    internal static void RecordAppliedBrightness(int brightness)
+    {
+        var state = RunState.Load();
+        state.ManualOverrideUntilUnixMs = 0;
+        RecordApplied(state, brightness);
+    }
+
+    private static int InstallTasks(AppConfig config)
+    {
+        bool ok = TaskSchedulerHelper.InstallMainTask(out string? err);
+        Console.WriteLine(ok
+            ? I18n.T($"Startup/wake task registered: {TaskSchedulerHelper.MainTaskName}", $"Açılış/uyanış görevi tanımlandı: {TaskSchedulerHelper.MainTaskName}")
+            : I18n.T($"Failed to register startup/wake task: {err}", $"Açılış/uyanış görevi tanımlanamadı: {err}"));
+
+        bool ok2 = TaskSchedulerHelper.ApplyPeriodicTask(config, out string? err2);
+        if (config.PeriodicEnabled)
+        {
+            Console.WriteLine(ok2
+                ? I18n.T($"Periodic task registered: every {config.PeriodicIntervalMinutes} min", $"Periyodik görev tanımlandı: her {config.PeriodicIntervalMinutes} dakikada bir")
+                : I18n.T($"Failed to register periodic task: {err2}", $"Periyodik görev tanımlanamadı: {err2}"));
+        }
+        Console.WriteLine(I18n.T($"Executable: {Environment.ProcessPath}", $"Çalıştırılacak dosya: {Environment.ProcessPath}"));
+        return ok && ok2 ? 0 : 1;
+    }
+
+    private static int UninstallTasks()
+    {
+        foreach (string name in new[] { TaskSchedulerHelper.MainTaskName, TaskSchedulerHelper.PeriodicTaskName })
+        {
+            if (TaskSchedulerHelper.TaskExists(name) && TaskSchedulerHelper.DeleteTask(name, out _))
+            {
+                Console.WriteLine(I18n.T($"Removed task: {name}", $"Görev kaldırıldı: {name}"));
+            }
+        }
+        return 0;
+    }
+
+    private static void AttachParentConsoleIfNeeded()
+    {
+        try
+        {
+            if (!Console.IsOutputRedirected)
+            {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+            Console.OutputEncoding = Encoding.UTF8;
+        }
+        catch
+        {
+            // Ignore console attach issues
+        }
+    }
+
+    private static void PrintHelp()
+    {
+        if (I18n.IsTr)
+        {
+            Console.WriteLine("AutoCamBrightness — Dahili Webcam ile Otomatik Ekran Parlaklığı");
+            Console.WriteLine("Kullanım:");
+            Console.WriteLine("  AutoCamBrightness.exe                 Kontrol ve Kalibrasyon arayüzünü açar");
+            Console.WriteLine("  AutoCamBrightness.exe --now           Penceresiz anlık ölçüm ve parlaklık ayarı");
+            Console.WriteLine("  AutoCamBrightness.exe --auto          Açılış/uyanış modu (gecikme + cooldown)");
+            Console.WriteLine("  AutoCamBrightness.exe --periodic      Periyodik mod (kilit/boşta/manuel ayar korumalı)");
+            Console.WriteLine("  AutoCamBrightness.exe --test          Detaylı konsol çıktısıyla ölçüm ve ayar");
+            Console.WriteLine("  AutoCamBrightness.exe --dry-run       Parlaklığı değiştirmeden sadece ölçüm");
+            Console.WriteLine("  AutoCamBrightness.exe --install-task  Görev Zamanlayıcı görevlerini kurar/günceller");
+            Console.WriteLine("  AutoCamBrightness.exe --uninstall-task Tüm görevleri kaldırır");
+            Console.WriteLine("  AutoCamBrightness.exe --lang en       Dili geçici olarak seçer (en | tr | auto)");
+        }
+        else
+        {
+            Console.WriteLine("AutoCamBrightness — Webcam-Based Ambient Screen Brightness for Windows");
+            Console.WriteLine("Usage:");
+            Console.WriteLine("  AutoCamBrightness.exe                 Open Control & Calibration GUI");
+            Console.WriteLine("  AutoCamBrightness.exe --now           Silent one-shot measurement & adjustment");
+            Console.WriteLine("  AutoCamBrightness.exe --auto          Startup/wake mode (wake delay + cooldown)");
+            Console.WriteLine("  AutoCamBrightness.exe --periodic      Periodic mode (skips when locked/idle/manually overridden)");
+            Console.WriteLine("  AutoCamBrightness.exe --test          Measure & adjust with verbose output");
+            Console.WriteLine("  AutoCamBrightness.exe --dry-run       Measure only, do not change brightness");
+            Console.WriteLine("  AutoCamBrightness.exe --install-task  Register/update Task Scheduler tasks");
+            Console.WriteLine("  AutoCamBrightness.exe --uninstall-task Remove all scheduled tasks");
+            Console.WriteLine("  AutoCamBrightness.exe --lang en       Override language (en | tr | auto)");
+        }
+    }
+
+    private static string LogPath => Path.Combine(AppContext.BaseDirectory, "last_runs.log");
+
+    private static void WriteVerbose(bool enabled, string text)
+    {
+        if (!enabled) return;
+        try
+        {
+            Console.WriteLine(text);
+        }
+        catch
+        {
+            // Ignore if no stdout attached
+        }
+    }
+
+    internal static void WriteLogEntry(AppConfig config, string line) => Log(config, line);
+
+    private static void Log(AppConfig config, string line)
+    {
+        if (!config.EnableLogging) return;
+        try
+        {
+            var fileInfo = new FileInfo(LogPath);
+            if (fileInfo.Exists && fileInfo.Length > 65536)
+            {
+                string[] tail = File.ReadAllLines(LogPath).TakeLast(150).ToArray();
+                File.WriteAllLines(LogPath, tail, Encoding.UTF8);
+            }
+
+            File.AppendAllText(LogPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {line}{Environment.NewLine}", Encoding.UTF8);
+        }
+        catch
+        {
+            // Ignore logging errors
+        }
+    }
+}

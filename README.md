@@ -1,0 +1,122 @@
+# AutoCamBrightness
+
+**[English](#english) | [Türkçe](#türkçe)**
+
+---
+
+<a name="english"></a>
+
+## English
+
+**AutoCamBrightness** is a lightweight, zero-background-footprint Windows utility that automatically adjusts your laptop's built-in display brightness by briefly measuring ambient room light through the integrated webcam.
+
+Most Windows laptops ship without a dedicated hardware Ambient Light Sensor (ALS). Instead of running a heavy background daemon that keeps your webcam active, **AutoCamBrightness** runs as an event-driven one-shot `WinExe`: it wakes up for ~1 second at **PC startup**, upon **waking from Sleep / Modern Standby**, or upon **resuming from Hibernate** (or on demand via **`Ctrl + Alt + B`**), measures ambient luminance, smoothly transitions screen brightness, restores camera auto-exposure, and **exits completely** (`0 MB` background RAM, no taskbar/tray clutter).
+
+### Key Features
+- **Zero Background Footprint:** Runs only when triggered (`~1s`), shows no console flash or taskbar icon during automatic triggers, and exits immediately after adjusting brightness.
+- **Hardware Fixed-Exposure Metering:** Uses native Windows Media Foundation (`mfplat.dll` / `mfreadwrite.dll`) COM APIs with **zero external NuGet dependencies**. Temporarily locks UVC manual exposure, gain, backlight compensation, and white balance during capture, waits for frame-to-frame sensor stabilization (`ΔY`), and restores full Auto-Exposure before closing so video calls (Zoom/Teams) are never affected.
+- **Screen Glare Mitigation:** Weights the upper/peripheral background region (`75%` default) higher than the lower-center face zone so light reflected from a bright laptop screen onto your face in a dark room does not fool the sensor.
+- **Direct Kernel Display Driver (`\\.\LCD`):** Controls laptop panel brightness directly via `IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS` for fast, smooth transitions without WMI/COM apartment conflicts.
+- **Full Power-State Coverage:** Supports Windows **User Logon**, **Legacy Sleep (S3)**, **Modern Standby (`S0 Low Power Idle`, Event ID `507`)**, and **Hibernate (`Event ID 1 / 107`)**—including when running on battery power.
+- **Interactive Calibration & Advanced Settings GUI:** Opening `AutoCamBrightness.exe` directly launches a tabbed Control & Calibration window with live brightness slider preview, an interactive **Calibration Curve Graph**, one-click Task Scheduler & `Ctrl + Alt + B` shortcut setup, camera device selection, and full sensor tuning.
+- **Automatic Localization (`English` & `Türkçe`):** Automatically opens in **English** on English/international Windows systems and in **Türkçe** on Turkish Windows systems, with a live language switcher in the header.
+- **Optional Periodic Measurement:** Re-measure every *N* minutes (configurable, 1–240) to adapt to changing light. Implemented as a separate scheduled task, so there is still **no background process**. Periodic runs are skipped automatically when the session is locked, when you have been idle, optionally on battery, and **when you have manually changed the brightness yourself** (automatic adjustments pause for a configurable time).
+
+### Requirements
+- Windows 10 or Windows 11 (x64) with a laptop internal display (`\\.\LCD`) and integrated webcam
+- [.NET 10 Desktop Runtime / SDK](https://dotnet.microsoft.com/download) (or target `net8.0-windows` / `net9.0-windows` in `AutoCamBrightness.csproj`)
+
+### Quick Start
+
+1. **Build the executable:**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\build.ps1
+   ```
+   This outputs `dist\AutoCamBrightness.exe`.
+
+2. **Calibrate for your room (Optional, Recommended):**
+   Double-click `dist\AutoCamBrightness.exe` → open the **Manual Calibration** tab → click **1. Measure Current Light**, drag the slider to your preferred brightness (live previewed on screen), and click **2. Add / Save Point**. Repeat for dark, normal, and bright room states.
+
+3. **Register automatic Startup / Sleep / Hibernate triggers:**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install-task.ps1
+   ```
+   *(Works with standard user privileges—no Administrator elevation required.)*
+
+4. **Register instant `Ctrl + Alt + B` keyboard shortcut (Optional):**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\create-shortcut.ps1
+   ```
+   *(Add `-AddToDesktop` to also create a Desktop shortcut.)*
+
+5. **Uninstall scheduled task anytime:**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\uninstall-task.ps1
+   ```
+
+### Command-Line Options
+
+| Command | Description |
+| :--- | :--- |
+| `AutoCamBrightness.exe` | Opens the Control, Manual Calibration & Advanced Settings GUI |
+| `AutoCamBrightness.exe --now` | Silent instant measurement & brightness adjustment (no window) |
+| `AutoCamBrightness.exe --auto` | Scheduled task mode (applies `WakeDelayMs` and `CooldownSeconds`) |
+| `AutoCamBrightness.exe --periodic` | Periodic mode (skips when locked, idle, or manually overridden) |
+| `AutoCamBrightness.exe --install-task` | Registers/updates the startup/wake task (and periodic task if enabled) |
+| `AutoCamBrightness.exe --uninstall-task` | Removes all AutoCamBrightness scheduled tasks |
+| `AutoCamBrightness.exe --test` | Measures and adjusts brightness with verbose console output |
+| `AutoCamBrightness.exe --dry-run` | Measures and prints sensor metrics without changing brightness |
+| `AutoCamBrightness.exe --lang en` | Overrides UI/CLI language (`en`, `tr`, or `auto`) |
+
+### Configuration (`config.json`)
+A `config.json` file is automatically generated next to `AutoCamBrightness.exe` on first run (see [`config.example.json`](config.example.json) for a documented template). All settings can also be edited directly from the **Manual Calibration** and **Advanced Settings** tabs.
+
+### License
+Released under the [MIT License](LICENSE).
+
+---
+
+<a name="türkçe"></a>
+
+## Türkçe
+
+**AutoCamBrightness**, donanımsal ortam ışığı sensörü (ALS) bulunmayan Windows laptoplarda dahili webcam üzerinden ~1 saniyeliğine ortam ışığını ölçerek ekran parlaklığını yumuşak geçişle ayarlayan ve hemen kapanan açık kaynaklı bir araçtır.
+
+Arka planda sürekli çalışan, görev çubuğunda veya sistem tepsisinde (tray) yer kaplayan servislerin aksine **tetikleme bazlı (`WinExe`)** çalışır: **bilgisayar ilk açıldığında**, **uyku modundan (S3 ve Modern Standby)** veya **hazırda beklemeden (Hibernate)** uyanıldığında (ya da **`Ctrl + Alt + B`** kısayoluna bastığınızda) sessizce çalışır, parlaklığı ayarlar ve tamamen kapanır (`0 MB` arka plan bellek tüketimi).
+
+### Öne Çıkan Özellikler
+- **Sıfır Arka Plan Tüketimi ve %100 Görünmez Otomatik Mod:** Otomatik tetiklemelerde ekranda hiçbir pencere veya konsol açılmaz, görev çubuğunda görünmez.
+- **Sabit Manuel Pozlama & Kararlılık Kilidi:** Harici NuGet paketi gerektirmeden doğrudan Windows Media Foundation COM arayüzünü kullanır. Ölçüm anında kamerayı sabit pozlamaya (`-5`) alır, arka ışık telafisini (`BacklightCompensation`) ve beyaz dengesini kilitler, kareler arası parlaklık dengelenene (`ΔY`) kadar bekler ve kamerayı kapatmadan önce `Auto-Exposure` moduna geri döndürür.
+- **Ekran Yansıması Koruması:** Karanlık odada ekran ışığının yüzünüze yansımasından yanılmamak için görüntünün üst ve çevre (oda/tavan) bölgelerine daha yüksek ağırlık verir (`%75` varsayılan).
+- **Doğrudan Çekirdek Ekran Sürücüsü (`\\.\LCD`):** Parlaklığı `IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS` üzerinden doğrudan donanım sürücüsüne iletir; hızlı ve akıcı geçiş sağlar.
+- **Canlı Önizlemeli Manuel Kalibrasyon ve Gelişmiş Ayarlar:** `AutoCamBrightness.exe` dosyasına çift tıkladığınızda açılan arayüzde **Canlı Eğri Grafiği**, tek tıkla otomatik görev / `Ctrl + Alt + B` kısayol kurulumu, kamera seçici ve canlı parlaklık sürgüsü yer alır.
+- **Otomatik Çoklu Dil Desteği (`Türkçe` & `English`):** Türkçe Windows'ta otomatik Türkçe, İngilizce/yabancı Windows sistemlerde otomatik İngilizce açılır; üst menüden anlık değiştirilebilir.
+- **İsteğe Bağlı Periyodik Ölçüm:** Değişen ışık koşullarına uyum için her *N* dakikada bir (1–240 dk, ayarlanabilir) yeniden ölçüm yapar. Ayrı bir zamanlanmış görev olarak çalıştığı için yine **arka planda süreç kalmaz**. Oturum kilitliyken, bilgisayar boştayken, isteğe bağlı olarak pildeyken ve **parlaklığı kendiniz elle değiştirdiğinizde** (ayarlanabilir süre boyunca) otomatik olarak atlanır. **Gelişmiş Ayarlar → Periyodik Ölçüm** bölümünden açılır.
+
+### Hızlı Kurulum
+
+1. **Projeyi derleyin:**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\build.ps1
+   ```
+
+2. **Odanıza göre kalibre edin (İsteğe bağlı, Önerilen):**
+   `dist\AutoCamBrightness.exe` dosyasına çift tıklayın → **Manuel Kalibrasyon** sekmesine geçin → **1. Şu Anki Işığı Ölç** butonuna basın, sürgüyle istediğiniz parlaklığı seçin ve **2. Eğriye Ekle / Kaydet** butonuna tıklayın.
+
+3. **Açılış, Uyku ve Hazırda Bekleme görevini tanımlayın:**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install-task.ps1
+   ```
+
+4. **Anlık `Ctrl + Alt + B` klavye kısayolunu oluşturun (İsteğe bağlı):**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\create-shortcut.ps1
+   ```
+
+5. **Zamanlanmış görevi kaldırmak için:**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\uninstall-task.ps1
+   ```
+
+### Lisans
+[MIT Lisansı](LICENSE) altında sunulmuştur.

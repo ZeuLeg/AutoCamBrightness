@@ -1,0 +1,25 @@
+# Build outputs
+[Bb]in/
+[Oo]bj/
+[Dd]ist/
+[Pp]ublish/
+
+# IDE & OS files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+Thumbs.db
+Desktop.ini
+
+# Runtime logs, state & user-local config/shortcuts
+last_runs.log
+last_run.stamp
+*.log
+*.stamp
+*.lnk
+config.json
+state.json

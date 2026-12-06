@@ -1,0 +1,68 @@
+{
+  "Language": "auto",
+  "CameraNameFilter": "",
+  "Mode": 0,
+  "WarmupFrames": 10,
+  "SampleFrames": 6,
+  "WaitForStableExposure": true,
+  "StabilityThresholdY": 1.2,
+  "UseFixedExposureIfSupported": true,
+  "FixedExposureLog2Sec": -5,
+  "LockBacklightAndWhiteBalance": true,
+  "PeripheryWeightPercent": 75,
+  "LuxCalibrationScaleK": 15.427,
+  "LuxCalibrationGamma": 0.2936,
+  "MinBrightness": 10,
+  "MaxBrightness": 100,
+  "MinChangeThreshold": 2,
+  "SmoothTransition": true,
+  "WakeDelayMs": 1200,
+  "CooldownSeconds": 12,
+  "EnableLogging": true,
+  "PeriodicEnabled": false,
+  "PeriodicIntervalMinutes": 5,
+  "PeriodicPauseOnBattery": false,
+  "PeriodicSkipWhenIdleMinutes": 10,
+  "RespectManualOverride": true,
+  "ManualOverridePauseMinutes": 30,
+  "SensorCurve": [
+    {
+      "SensorY": 0.0,
+      "Brightness": 10,
+      "Note": "0 Lux (Dark)"
+    },
+    {
+      "SensorY": 24.0,
+      "Brightness": 40,
+      "Note": "~15-20 Lux (Dim)"
+    },
+    {
+      "SensorY": 46.5,
+      "Brightness": 70,
+      "Note": "44 Lux (Normal Indoor)"
+    },
+    {
+      "SensorY": 64.0,
+      "Brightness": 100,
+      "Note": "80+ Lux (Bright)"
+    }
+  ],
+  "LuxBrightnessCurve": [
+    {
+      "Lux": 0.0,
+      "Brightness": 10
+    },
+    {
+      "Lux": 44.0,
+      "Brightness": 70
+    },
+    {
+      "Lux": 50.0,
+      "Brightness": 70
+    },
+    {
+      "Lux": 80.0,
+      "Brightness": 100
+    }
+  ]
+}

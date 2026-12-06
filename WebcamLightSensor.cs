@@ -1,0 +1,1094 @@
+using System.Runtime.InteropServices;
+
+namespace AutoCamBrightness;
+
+public sealed record LightMeasurement(
+    string CameraName,
+    int Width,
+    int Height,
+    bool UsedManualExposure,
+    int? ExposureValue,
+    double RawMeanY,
+    double PeripheryMeanY,
+    double CenterMeanY,
+    double EffectiveY,
+    double TemporalNoise,
+    double DarkPixelRatio,
+    double EstimatedLux,
+    long ElapsedMs
+);
+
+public static unsafe class WebcamLightSensor
+{
+    private const uint MF_VERSION = 0x00020070;
+    private const uint MFSTARTUP_LITE = 1;
+    private const uint MF_SOURCE_READER_FIRST_VIDEO_STREAM = 0xFFFFFFFC;
+    private const uint MF_SOURCE_READER_MEDIASOURCE = 0xFFFFFFFF;
+
+    private const int CameraControl_Exposure = 4;
+    private const int VideoProcAmp_WhiteBalance = 4;
+    private const int VideoProcAmp_BacklightCompensation = 8;
+    private const int VideoProcAmp_Gain = 9;
+    private const int Flags_Auto = 0x0001;
+    private const int Flags_Manual = 0x0002;
+
+    private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE = new("c60ac5fe-252a-478f-a0ef-bc8fa5f7cad3");
+    private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID = new("8ac3587a-4ae7-42d8-99e0-0a6013eef90f");
+    private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME = new("60d0e559-52f8-4fa2-bbce-acdb34a8ec01");
+    private static readonly Guid MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = new("fb394f3d-ccf1-42ee-bbb3-f9b845d5681d");
+
+    private static readonly Guid MF_MT_MAJOR_TYPE = new("48eba18e-f8c9-4687-bf11-0a74c9f96a8f");
+    private static readonly Guid MF_MT_SUBTYPE = new("f7e34c9a-42e8-4714-b74b-cb29d72c35e5");
+    private static readonly Guid MF_MT_FRAME_SIZE = new("1652c33d-d6b2-4012-b834-72030849a37d");
+
+    private static readonly Guid MFMediaType_Video = new("73646976-0000-0010-8000-00AA00389B71");
+    private static readonly Guid MFVideoFormat_RGB32 = new("00000016-0000-0010-8000-00AA00389B71");
+    private static readonly Guid MFVideoFormat_ARGB32 = new("00000015-0000-0010-8000-00AA00389B71");
+    private static readonly Guid MFVideoFormat_NV12 = new("3231564E-0000-0010-8000-00AA00389B71");
+    private static readonly Guid MFVideoFormat_YUY2 = new("32595559-0000-0010-8000-00AA00389B71");
+
+    private static readonly Guid IID_IMFMediaSource = new("279a808d-aec7-40c8-9c6b-a6b492c78a66");
+    private static readonly Guid IID_IAMCameraControl = new("C6E13370-30AC-11d0-A18C-00A0C9118956");
+    private static readonly Guid IID_IAMVideoProcAmp = new("C6E13360-30AC-11d0-A18C-00A0C9118956");
+
+    [DllImport("mfplat.dll", ExactSpelling = true)]
+    private static extern int MFStartup(uint version, uint dwFlags);
+
+    [DllImport("mfplat.dll", ExactSpelling = true)]
+    private static extern int MFShutdown();
+
+    [DllImport("mfplat.dll", ExactSpelling = true)]
+    private static extern int MFCreateAttributes(out IntPtr ppMFAttributes, uint cInitialSize);
+
+    [DllImport("mfplat.dll", ExactSpelling = true)]
+    private static extern int MFCreateMediaType(out IntPtr ppMFType);
+
+    [DllImport("mf.dll", ExactSpelling = true)]
+    private static extern int MFEnumDeviceSources(IntPtr pAttributes, out IntPtr pppSourceActivate, out uint pcSourceActivate);
+
+    [DllImport("mfreadwrite.dll", ExactSpelling = true)]
+    private static extern int MFCreateSourceReaderFromMediaSource(IntPtr pMediaSource, IntPtr pAttributes, out IntPtr ppSourceReader);
+
+    public static List<string> ListCameraNames()
+    {
+        var names = new List<string>();
+        if (MFStartup(MF_VERSION, MFSTARTUP_LITE) < 0)
+        {
+            return names;
+        }
+
+        IntPtr pEnumAttr = IntPtr.Zero;
+        IntPtr ppDevices = IntPtr.Zero;
+        uint count = 0;
+
+        try
+        {
+            if (MFCreateAttributes(out pEnumAttr, 1) >= 0 &&
+                AttrSetGUID(pEnumAttr, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID) >= 0 &&
+                MFEnumDeviceSources(pEnumAttr, out ppDevices, out count) >= 0 &&
+                ppDevices != IntPtr.Zero)
+            {
+                var devices = (IntPtr*)ppDevices;
+                for (int i = 0; i < (int)count; i++)
+                {
+                    string? name = GetFriendlyName(devices[i]);
+                    if (!string.IsNullOrWhiteSpace(name) && !names.Contains(name, StringComparer.OrdinalIgnoreCase))
+                    {
+                        names.Add(name);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (ppDevices != IntPtr.Zero)
+            {
+                var devices = (IntPtr*)ppDevices;
+                for (int i = 0; i < (int)count; i++)
+                {
+                    IntPtr dev = devices[i];
+                    SafeRelease(ref dev);
+                }
+                Marshal.FreeCoTaskMem(ppDevices);
+            }
+            SafeRelease(ref pEnumAttr);
+            MFShutdown();
+        }
+
+        return names;
+    }
+
+    public static bool TryMeasure(AppConfig config, out LightMeasurement? measurement, out string? error)
+    {
+        measurement = null;
+        error = null;
+
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (TryMeasureOnce(config, out measurement, out error))
+            {
+                return true;
+            }
+
+            if (attempt < 2)
+            {
+                Thread.Sleep(700);
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryMeasureOnce(AppConfig config, out LightMeasurement? measurement, out string? error)
+    {
+        measurement = null;
+        error = null;
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+        if (hr < 0)
+        {
+            error = I18n.T($"MFStartup failed (0x{hr:X8}).", $"MFStartup başarısız oldu (0x{hr:X8}).");
+            return false;
+        }
+
+        IntPtr pEnumAttr = IntPtr.Zero;
+        IntPtr ppDevices = IntPtr.Zero;
+        uint deviceCount = 0;
+        IntPtr pMediaSource = IntPtr.Zero;
+        IntPtr pReaderAttr = IntPtr.Zero;
+        IntPtr pSourceReader = IntPtr.Zero;
+        IntPtr pCamControl = IntPtr.Zero;
+        IntPtr pProcAmp = IntPtr.Zero;
+
+        bool changedExposure = false;
+        int origExpVal = 0, origExpFlags = Flags_Auto;
+        bool changedGain = false;
+        int origGainVal = 0, origGainFlags = Flags_Auto;
+        bool changedBacklight = false;
+        int origBacklightVal = 0, origBacklightFlags = Flags_Auto;
+        bool changedWhiteBalance = false;
+        int origWbVal = 0, origWbFlags = Flags_Auto;
+        int selectedIndex = -1;
+
+        try
+        {
+            hr = MFCreateAttributes(out pEnumAttr, 1);
+            if (hr < 0)
+            {
+                error = I18n.T($"MFCreateAttributes failed (0x{hr:X8}).", $"MFCreateAttributes başarısız (0x{hr:X8}).");
+                return false;
+            }
+
+            hr = AttrSetGUID(pEnumAttr, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+            if (hr < 0)
+            {
+                error = I18n.T($"Failed to set VIDCAP attribute (0x{hr:X8}).", $"VIDCAP özniteliği ayarlanamadı (0x{hr:X8}).");
+                return false;
+            }
+
+            hr = MFEnumDeviceSources(pEnumAttr, out ppDevices, out deviceCount);
+            if (hr < 0 || deviceCount == 0 || ppDevices == IntPtr.Zero)
+            {
+                error = I18n.T("No active webcam device found on the system.", "Sistemde aktif bir webcam bulunamadı.");
+                return false;
+            }
+
+            string selectedName = "Integrated Webcam";
+            var devices = (IntPtr*)ppDevices;
+
+            for (int pass = 0; pass < 2 && selectedIndex < 0; pass++)
+            {
+                for (int i = 0; i < (int)deviceCount; i++)
+                {
+                    string name = GetFriendlyName(devices[i]) ?? $"Camera #{i}";
+
+                    if (!string.IsNullOrWhiteSpace(config.CameraNameFilter))
+                    {
+                        if (name.Contains(config.CameraNameFilter, StringComparison.OrdinalIgnoreCase))
+                        {
+                            selectedIndex = i;
+                            selectedName = name;
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if (pass == 0 && IsLikelyIrOrVirtualCamera(name))
+                    {
+                        continue;
+                    }
+
+                    selectedIndex = i;
+                    selectedName = name;
+                    break;
+                }
+            }
+
+            if (selectedIndex < 0)
+            {
+                error = I18n.T(
+                    $"No camera matched filter ('{config.CameraNameFilter}').",
+                    $"Filtreyle eşleşen kamera bulunamadı ('{config.CameraNameFilter}').");
+                return false;
+            }
+
+            hr = ActivateMediaSource(devices[selectedIndex], out pMediaSource);
+            if (hr < 0 || pMediaSource == IntPtr.Zero)
+            {
+                error = I18n.T(
+                    $"Could not open webcam or it is currently in use by another app (0x{hr:X8}).",
+                    $"Kamera açılamadı veya başka bir uygulama tarafından kullanılıyor (0x{hr:X8}).");
+                return false;
+            }
+
+            hr = MFCreateAttributes(out pReaderAttr, 1);
+            if (hr >= 0)
+            {
+                AttrSetUINT32(pReaderAttr, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+            }
+
+            hr = MFCreateSourceReaderFromMediaSource(pMediaSource, pReaderAttr, out pSourceReader);
+            if (hr < 0 || pSourceReader == IntPtr.Zero)
+            {
+                error = I18n.T($"Failed to create IMFSourceReader (0x{hr:X8}).", $"IMFSourceReader oluşturulamadı (0x{hr:X8}).");
+                return false;
+            }
+
+            ConfigureOptimalVideoFormat(pSourceReader, out int width, out int height, out Guid activeSubtype);
+            if (width <= 0 || height <= 0)
+            {
+                error = I18n.T("Could not read webcam video resolution.", "Kamera görüntü çözünürlüğü okunamadı.");
+                return false;
+            }
+
+            // Query camera hardware exposure & gain controls
+            bool usedManualExposure = false;
+            int? reportedExposure = null;
+
+            if (ReaderGetService(pSourceReader, IID_IAMCameraControl, out pCamControl) >= 0 && pCamControl != IntPtr.Zero)
+            {
+                if (ControlGet(pCamControl, CameraControl_Exposure, out origExpVal, out origExpFlags) >= 0)
+                {
+                    reportedExposure = origExpVal;
+                }
+
+                if (config.UseFixedExposureIfSupported &&
+                    ControlGetRange(pCamControl, CameraControl_Exposure, out int expMin, out int expMax, out _, out _, out int expCaps) >= 0 &&
+                    (expCaps & Flags_Manual) != 0)
+                {
+                    int targetExp = Math.Clamp(config.FixedExposureLog2Sec, expMin, expMax);
+                    if (ControlSet(pCamControl, CameraControl_Exposure, targetExp, Flags_Manual) >= 0)
+                    {
+                        changedExposure = true;
+                        usedManualExposure = true;
+                        reportedExposure = targetExp;
+                    }
+                }
+            }
+
+            if (ReaderGetService(pSourceReader, IID_IAMVideoProcAmp, out pProcAmp) >= 0 &&
+                pProcAmp != IntPtr.Zero)
+            {
+                if (usedManualExposure &&
+                    ControlGet(pProcAmp, VideoProcAmp_Gain, out origGainVal, out origGainFlags) >= 0 &&
+                    ControlGetRange(pProcAmp, VideoProcAmp_Gain, out int gainMin, out int gainMax, out _, out int gainDef, out int gainCaps) >= 0 &&
+                    (gainCaps & Flags_Manual) != 0)
+                {
+                    int targetGain = Math.Clamp(gainDef, gainMin, gainMax);
+                    if (ControlSet(pProcAmp, VideoProcAmp_Gain, targetGain, Flags_Manual) >= 0)
+                    {
+                        changedGain = true;
+                    }
+                }
+
+                if (config.LockBacklightAndWhiteBalance)
+                {
+                    if (ControlGet(pProcAmp, VideoProcAmp_BacklightCompensation, out origBacklightVal, out origBacklightFlags) >= 0 &&
+                        ControlGetRange(pProcAmp, VideoProcAmp_BacklightCompensation, out int blMin, out int blMax, out _, out _, out int blCaps) >= 0)
+                    {
+                        int blFlags = (blCaps & Flags_Manual) != 0 ? Flags_Manual : origBacklightFlags;
+                        int targetBl = Math.Clamp(0, blMin, blMax);
+                        if (ControlSet(pProcAmp, VideoProcAmp_BacklightCompensation, targetBl, blFlags) >= 0)
+                        {
+                            changedBacklight = true;
+                        }
+                    }
+
+                    if (ControlGet(pProcAmp, VideoProcAmp_WhiteBalance, out origWbVal, out origWbFlags) >= 0 &&
+                        ControlGetRange(pProcAmp, VideoProcAmp_WhiteBalance, out int wbMin, out int wbMax, out _, out int wbDef, out int wbCaps) >= 0 &&
+                        (wbCaps & Flags_Manual) != 0)
+                    {
+                        int targetWb = Math.Clamp(wbDef, wbMin, wbMax);
+                        if (ControlSet(pProcAmp, VideoProcAmp_WhiteBalance, targetWb, Flags_Manual) >= 0)
+                        {
+                            changedWhiteBalance = true;
+                        }
+                    }
+                }
+            }
+
+            int maxSettleExtra = config.WaitForStableExposure ? 16 : 0;
+            int totalToRead = config.WarmupFrames + config.SampleFrames;
+            int collected = 0;
+            int validFramesSeen = 0;
+            int settleCount = 0;
+            bool settled = !config.WaitForStableExposure;
+            double? prevWarmupMeanY = null;
+            int maxReadAttempts = totalToRead + maxSettleExtra + 24;
+
+            double sumRawY = 0;
+            double sumPeripheryY = 0;
+            double sumCenterY = 0;
+            double sumDarkRatio = 0;
+            double sumTemporalNoise = 0;
+            int noisePairs = 0;
+            byte[]? prevGrid = null;
+
+            for (int iter = 0; iter < maxReadAttempts && collected < config.SampleFrames; iter++)
+            {
+                hr = ReaderReadSample(
+                    pSourceReader,
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    0,
+                    out _,
+                    out uint streamFlags,
+                    out _,
+                    out IntPtr pSample);
+
+                if (hr < 0)
+                {
+                    error = I18n.T($"Failed to read frame from webcam (0x{hr:X8}).", $"Kameradan kare okunamadı (0x{hr:X8}).");
+                    return false;
+                }
+
+                if (pSample == IntPtr.Zero)
+                {
+                    if ((streamFlags & 0x00000001) != 0)
+                    {
+                        error = I18n.T("Webcam reported a stream error.", "Kamera akış hatası bildirdi.");
+                        return false;
+                    }
+                    Thread.Sleep(15);
+                    continue;
+                }
+
+                try
+                {
+                    if (!AnalyzeSampleFrame(
+                            pSample,
+                            width,
+                            height,
+                            activeSubtype,
+                            ref prevGrid,
+                            out double frameMeanY,
+                            out double framePeripheryY,
+                            out double frameCenterY,
+                            out double frameDarkRatio,
+                            out double? frameNoise))
+                    {
+                        continue;
+                    }
+
+                    validFramesSeen++;
+
+                    if (validFramesSeen <= config.WarmupFrames)
+                    {
+                        prevWarmupMeanY = frameMeanY;
+                        continue;
+                    }
+
+                    if (!settled && validFramesSeen <= config.WarmupFrames + maxSettleExtra)
+                    {
+                        if (prevWarmupMeanY.HasValue && Math.Abs(frameMeanY - prevWarmupMeanY.Value) <= config.StabilityThresholdY)
+                        {
+                            settleCount++;
+                            if (settleCount >= 2)
+                            {
+                                settled = true;
+                            }
+                        }
+                        else
+                        {
+                            settleCount = 0;
+                        }
+                        prevWarmupMeanY = frameMeanY;
+                        if (!settled)
+                        {
+                            continue;
+                        }
+                    }
+
+                    sumRawY += frameMeanY;
+                    sumPeripheryY += framePeripheryY;
+                    sumCenterY += frameCenterY;
+                    sumDarkRatio += frameDarkRatio;
+                    if (frameNoise.HasValue)
+                    {
+                        sumTemporalNoise += frameNoise.Value;
+                        noisePairs++;
+                    }
+                    collected++;
+                }
+                finally
+                {
+                    SafeRelease(ref pSample);
+                }
+            }
+
+            if (collected == 0)
+            {
+                error = I18n.T("Could not capture any valid video frame from webcam.", "Kameradan geçerli görüntü karesi alınamadı.");
+                return false;
+            }
+
+            // Re-read exposure if in auto mode in case camera updated AE value
+            if (!usedManualExposure && pCamControl != IntPtr.Zero)
+            {
+                if (ControlGet(pCamControl, CameraControl_Exposure, out int curExp, out _) >= 0)
+                {
+                    reportedExposure = curExp;
+                }
+            }
+
+            double avgRawY = sumRawY / collected;
+            double avgPeripheryY = sumPeripheryY / collected;
+            double avgCenterY = sumCenterY / collected;
+            double avgDarkRatio = sumDarkRatio / collected;
+            double avgNoise = noisePairs > 0 ? sumTemporalNoise / noisePairs : 0.0;
+
+            double estimatedLux = ComputeEstimatedLux(
+                avgPeripheryY,
+                avgCenterY,
+                avgDarkRatio,
+                avgNoise,
+                usedManualExposure,
+                reportedExposure,
+                config.PeripheryWeightPercent,
+                config.LuxCalibrationScaleK,
+                config.LuxCalibrationGamma,
+                out double effectiveY);
+
+            sw.Stop();
+            measurement = new LightMeasurement(
+                selectedName,
+                width,
+                height,
+                usedManualExposure,
+                reportedExposure,
+                Math.Round(avgRawY, 2),
+                Math.Round(avgPeripheryY, 2),
+                Math.Round(avgCenterY, 2),
+                Math.Round(effectiveY, 2),
+                Math.Round(avgNoise, 2),
+                Math.Round(avgDarkRatio, 3),
+                Math.Round(estimatedLux, 1),
+                sw.ElapsedMilliseconds);
+
+            return true;
+        }
+        finally
+        {
+            // Always restore auto exposure, gain, backlight & white balance before releasing camera
+            if (changedWhiteBalance && pProcAmp != IntPtr.Zero)
+            {
+                int restoreFlags = (origWbFlags & Flags_Auto) != 0 ? Flags_Auto : origWbFlags;
+                ControlSet(pProcAmp, VideoProcAmp_WhiteBalance, origWbVal, restoreFlags);
+            }
+
+            if (changedBacklight && pProcAmp != IntPtr.Zero)
+            {
+                ControlSet(pProcAmp, VideoProcAmp_BacklightCompensation, origBacklightVal, origBacklightFlags);
+            }
+
+            if (changedGain && pProcAmp != IntPtr.Zero)
+            {
+                int restoreFlags = (origGainFlags & Flags_Auto) != 0 ? Flags_Auto : origGainFlags;
+                ControlSet(pProcAmp, VideoProcAmp_Gain, origGainVal, restoreFlags);
+            }
+
+            if (changedExposure && pCamControl != IntPtr.Zero)
+            {
+                int restoreFlags = (origExpFlags & Flags_Auto) != 0 ? Flags_Auto : origExpFlags;
+                ControlSet(pCamControl, CameraControl_Exposure, origExpVal, restoreFlags);
+            }
+
+            SafeRelease(ref pProcAmp);
+            SafeRelease(ref pCamControl);
+            SafeRelease(ref pSourceReader);
+            SafeRelease(ref pReaderAttr);
+
+            if (pMediaSource != IntPtr.Zero)
+            {
+                MediaSourceShutdown(pMediaSource);
+                SafeRelease(ref pMediaSource);
+            }
+
+            if (ppDevices != IntPtr.Zero)
+            {
+                var devices = (IntPtr*)ppDevices;
+                for (int i = 0; i < (int)deviceCount; i++)
+                {
+                    if (devices[i] != IntPtr.Zero)
+                    {
+                        if (i == selectedIndex)
+                        {
+                            ActivateShutdownObject(devices[i]);
+                        }
+                        IntPtr dev = devices[i];
+                        SafeRelease(ref dev);
+                    }
+                }
+                Marshal.FreeCoTaskMem(ppDevices);
+            }
+
+            SafeRelease(ref pEnumAttr);
+            MFShutdown();
+        }
+    }
+
+    private static double ComputeEstimatedLux(
+        double peripheryY,
+        double centerY,
+        double darkRatio,
+        double temporalNoise,
+        bool usedManualExposure,
+        int? reportedExposure,
+        int peripheryWeightPercent,
+        double scaleK,
+        double gamma,
+        out double effectiveY)
+    {
+        double basePeripheryWeight = Math.Clamp(peripheryWeightPercent / 100.0, 0.0, 1.0);
+        // Mitigate laptop screen reflection off user's face in dark rooms
+        double peripheryWeight = (peripheryY < 28.0 && centerY > peripheryY * 1.9)
+            ? Math.Max(basePeripheryWeight, 0.85)
+            : basePeripheryWeight;
+        effectiveY = peripheryWeight * peripheryY + (1.0 - peripheryWeight) * centerY;
+
+        double sensorY = effectiveY;
+        if (!usedManualExposure)
+        {
+            // Auto-Exposure fallback: compensate for AGC noise boost & shadow ratio
+            double noisePenalty = Math.Clamp((temporalNoise - 1.8) * 5.2, 0.0, 48.0);
+            sensorY = Math.Max(0.0, effectiveY * (1.0 - 0.35 * darkRatio) - noisePenalty * 1.3);
+
+            if (reportedExposure.HasValue && reportedExposure.Value <= -1 && reportedExposure.Value >= -11)
+            {
+                int expDiff = -5 - reportedExposure.Value;
+                double expFactor = Math.Pow(1.32, Math.Clamp(expDiff, -4, 4));
+                sensorY *= expFactor;
+            }
+        }
+
+        if (sensorY <= 0.5)
+        {
+            return 0.0;
+        }
+
+        // Inverse of calibrated CMOS response: EffectiveY = scaleK * (Lux ^ gamma)
+        double estLux = Math.Pow(sensorY / scaleK, 1.0 / gamma);
+        return Math.Clamp(estLux, 0.0, 10000.0);
+    }
+
+    private static bool AnalyzeSampleFrame(
+        IntPtr pSample,
+        int width,
+        int height,
+        Guid subtype,
+        ref byte[]? prevGrid,
+        out double meanY,
+        out double peripheryY,
+        out double centerY,
+        out double darkRatio,
+        out double? temporalNoise)
+    {
+        meanY = peripheryY = centerY = darkRatio = 0;
+        temporalNoise = null;
+
+        if (SampleConvertToContiguousBuffer(pSample, out IntPtr pBuffer) < 0 || pBuffer == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (BufferLock(pBuffer, out byte* pData, out _, out uint currentLen) < 0 || pData == null || currentLen == 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                int stepX = Math.Max(2, width / 96);
+                int stepY = Math.Max(2, height / 72);
+                int gridW = (width + stepX - 1) / stepX;
+                int gridH = (height + stepY - 1) / stepY;
+                int gridCount = gridW * gridH;
+
+                byte[] curGrid = new byte[gridCount];
+
+                bool isRgb32 = subtype == MFVideoFormat_RGB32 || subtype == MFVideoFormat_ARGB32;
+                bool isYuy2 = subtype == MFVideoFormat_YUY2;
+                bool isNv12 = subtype == MFVideoFormat_NV12;
+
+                int rowStride;
+                if (isRgb32)
+                {
+                    rowStride = (int)(currentLen / (uint)height);
+                    if (rowStride < width * 4) return false;
+                }
+                else if (isYuy2)
+                {
+                    rowStride = (int)(currentLen / (uint)height);
+                    if (rowStride < width * 2) return false;
+                }
+                else if (isNv12)
+                {
+                    // NV12 total size = stride * height * 3 / 2
+                    rowStride = (int)((currentLen * 2) / (uint)(height * 3));
+                    if (rowStride < width) rowStride = width;
+                    if ((uint)(rowStride * height) > currentLen) return false;
+                }
+                else
+                {
+                    return false;
+                }
+
+                long sumAll = 0;
+                long sumPeriphery = 0, cntPeriphery = 0;
+                long sumCenter = 0, cntCenter = 0;
+                int darkCount = 0;
+                int idx = 0;
+
+                int xLeft = (int)(width * 0.22);
+                int xRight = (int)(width * 0.78);
+                int yUpper = (int)(height * 0.35);
+
+                for (int y = 0; y < height; y += stepY)
+                {
+                    byte* row = pData + (y * rowStride);
+                    for (int x = 0; x < width; x += stepX)
+                    {
+                        byte lum;
+                        if (isRgb32)
+                        {
+                            int off = x * 4;
+                            int b = row[off];
+                            int g = row[off + 1];
+                            int r = row[off + 2];
+                            lum = (byte)((77 * r + 150 * g + 29 * b) >> 8);
+                        }
+                        else if (isYuy2)
+                        {
+                            // Y0 U Y1 V -> Y is at x * 2; expand video range 16..235 to 0..255
+                            int yRaw = row[x * 2];
+                            lum = (byte)Math.Clamp(((yRaw - 16) * 255) / 219, 0, 255);
+                        }
+                        else
+                        {
+                            int yRaw = row[x];
+                            lum = (byte)Math.Clamp(((yRaw - 16) * 255) / 219, 0, 255);
+                        }
+
+                        curGrid[idx++] = lum;
+                        sumAll += lum;
+
+                        if (lum < 22)
+                        {
+                            darkCount++;
+                        }
+
+                        if (y < yUpper || x < xLeft || x > xRight)
+                        {
+                            sumPeriphery += lum;
+                            cntPeriphery++;
+                        }
+                        else
+                        {
+                            sumCenter += lum;
+                            cntCenter++;
+                        }
+                    }
+                }
+
+                if (idx == 0) return false;
+
+                meanY = (double)sumAll / idx;
+                peripheryY = cntPeriphery > 0 ? (double)sumPeriphery / cntPeriphery : meanY;
+                centerY = cntCenter > 0 ? (double)sumCenter / cntCenter : meanY;
+                darkRatio = (double)darkCount / idx;
+
+                if (prevGrid is not null && prevGrid.Length == idx)
+                {
+                    long diffSum = 0;
+                    for (int i = 0; i < idx; i++)
+                    {
+                        diffSum += Math.Abs(curGrid[i] - prevGrid[i]);
+                    }
+                    temporalNoise = (double)diffSum / idx;
+                }
+
+                prevGrid = curGrid;
+                return true;
+            }
+            finally
+            {
+                BufferUnlock(pBuffer);
+            }
+        }
+        finally
+        {
+            SafeRelease(ref pBuffer);
+        }
+    }
+
+    private static void ConfigureOptimalVideoFormat(IntPtr pReader, out int width, out int height, out Guid activeSubtype)
+    {
+        width = 0;
+        height = 0;
+        activeSubtype = Guid.Empty;
+
+        int bestNativeIdx = -1;
+        int bestScore = int.MaxValue;
+        uint bestW = 0, bestH = 0;
+
+        for (uint i = 0; i < 64; i++)
+        {
+            if (ReaderGetNativeMediaType(pReader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, i, out IntPtr pNative) < 0 || pNative == IntPtr.Zero)
+            {
+                break;
+            }
+
+            try
+            {
+                if (AttrGetUINT64(pNative, MF_MT_FRAME_SIZE, out ulong frameSize) >= 0 &&
+                    AttrGetGUID(pNative, MF_MT_SUBTYPE, out Guid sub) >= 0)
+                {
+                    uint w = (uint)(frameSize >> 32);
+                    uint h = (uint)(frameSize & 0xFFFFFFFF);
+                    if (w < 160 || h < 120) continue;
+
+                    // Prefer 320x240 .. 640x480 and uncompressed NV12/YUY2 over MJPG for instant startup
+                    int resPenalty = (w <= 640 && h <= 480)
+                        ? (int)Math.Abs((int)(w * h) - (320 * 240)) / 100
+                        : 10000 + (int)(w * h) / 1000;
+
+                    int fmtBonus = (sub == MFVideoFormat_NV12 || sub == MFVideoFormat_YUY2) ? 0
+                        : (sub == MFVideoFormat_RGB32 ? 50 : 500);
+
+                    int totalCost = resPenalty + fmtBonus;
+                    if (totalCost < bestScore)
+                    {
+                        bestScore = totalCost;
+                        bestNativeIdx = (int)i;
+                        bestW = w;
+                        bestH = h;
+                    }
+                }
+            }
+            finally
+            {
+                SafeRelease(ref pNative);
+            }
+        }
+
+        // First set preferred low-res native stream if found
+        if (bestNativeIdx >= 0 &&
+            ReaderGetNativeMediaType(pReader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, (uint)bestNativeIdx, out IntPtr pChosenNative) >= 0 &&
+            pChosenNative != IntPtr.Zero)
+        {
+            try
+            {
+                ReaderSetCurrentMediaType(pReader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, pChosenNative);
+            }
+            finally
+            {
+                SafeRelease(ref pChosenNative);
+            }
+        }
+
+        // Request RGB32 output via Video Processor (handles MJPG, NV12, YUY2, I420 uniformly)
+        if (MFCreateMediaType(out IntPtr pRgbType) >= 0 && pRgbType != IntPtr.Zero)
+        {
+            try
+            {
+                AttrSetGUID(pRgbType, MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                AttrSetGUID(pRgbType, MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+                if (bestW > 0 && bestH > 0)
+                {
+                    ulong packed = ((ulong)bestW << 32) | bestH;
+                    AttrSetUINT64(pRgbType, MF_MT_FRAME_SIZE, packed);
+                }
+
+                if (ReaderSetCurrentMediaType(pReader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, pRgbType) < 0 && bestW > 0)
+                {
+                    // Retry RGB32 without forcing frame size
+                    if (MFCreateMediaType(out IntPtr pRgbAny) >= 0 && pRgbAny != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            AttrSetGUID(pRgbAny, MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                            AttrSetGUID(pRgbAny, MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+                            ReaderSetCurrentMediaType(pReader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, pRgbAny);
+                        }
+                        finally
+                        {
+                            SafeRelease(ref pRgbAny);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                SafeRelease(ref pRgbType);
+            }
+        }
+
+        // Read back negotiated media type
+        if (ReaderGetCurrentMediaType(pReader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, out IntPtr pCurrent) >= 0 && pCurrent != IntPtr.Zero)
+        {
+            try
+            {
+                if (AttrGetUINT64(pCurrent, MF_MT_FRAME_SIZE, out ulong fs) >= 0)
+                {
+                    width = (int)(fs >> 32);
+                    height = (int)(fs & 0xFFFFFFFF);
+                }
+                AttrGetGUID(pCurrent, MF_MT_SUBTYPE, out activeSubtype);
+            }
+            finally
+            {
+                SafeRelease(ref pCurrent);
+            }
+        }
+    }
+
+    private static bool IsLikelyIrOrVirtualCamera(string name)
+    {
+        return name.Contains("IR ", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith(" IR", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Infrared", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("OBS", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Virtual", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Nvidia Broadcast", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? GetFriendlyName(IntPtr pActivate)
+    {
+        Guid key = MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME;
+        IntPtr pStr = IntPtr.Zero;
+        uint cch = 0;
+        var vtbl = *(IntPtr**)pActivate;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, uint*, int>)vtbl[13];
+        int hr = fn(pActivate, &key, &pStr, &cch);
+        if (hr >= 0 && pStr != IntPtr.Zero)
+        {
+            try
+            {
+                return Marshal.PtrToStringUni(pStr);
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(pStr);
+            }
+        }
+        return null;
+    }
+
+    // --- Direct COM vtable wrappers ---
+
+    private static void SafeRelease(ref IntPtr pUnk)
+    {
+        if (pUnk != IntPtr.Zero)
+        {
+            var vtbl = *(IntPtr**)pUnk;
+            var release = (delegate* unmanaged[Stdcall]<IntPtr, uint>)vtbl[2];
+            release(pUnk);
+            pUnk = IntPtr.Zero;
+        }
+    }
+
+    private static int AttrGetUINT64(IntPtr pAttr, Guid key, out ulong val)
+    {
+        ulong tmp = 0;
+        var vtbl = *(IntPtr**)pAttr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, ulong*, int>)vtbl[8];
+        int hr = fn(pAttr, &key, &tmp);
+        val = tmp;
+        return hr;
+    }
+
+    private static int AttrGetGUID(IntPtr pAttr, Guid key, out Guid val)
+    {
+        Guid tmp = Guid.Empty;
+        var vtbl = *(IntPtr**)pAttr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, Guid*, int>)vtbl[10];
+        int hr = fn(pAttr, &key, &tmp);
+        val = tmp;
+        return hr;
+    }
+
+    private static int AttrSetUINT32(IntPtr pAttr, Guid key, uint val)
+    {
+        var vtbl = *(IntPtr**)pAttr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, uint, int>)vtbl[21];
+        return fn(pAttr, &key, val);
+    }
+
+    private static int AttrSetUINT64(IntPtr pAttr, Guid key, ulong val)
+    {
+        var vtbl = *(IntPtr**)pAttr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, ulong, int>)vtbl[22];
+        return fn(pAttr, &key, val);
+    }
+
+    private static int AttrSetGUID(IntPtr pAttr, Guid key, Guid val)
+    {
+        var vtbl = *(IntPtr**)pAttr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, Guid*, int>)vtbl[24];
+        return fn(pAttr, &key, &val);
+    }
+
+    private static int ActivateMediaSource(IntPtr pActivate, out IntPtr pMediaSource)
+    {
+        Guid iid = IID_IMFMediaSource;
+        IntPtr ppv = IntPtr.Zero;
+        var vtbl = *(IntPtr**)pActivate;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)vtbl[33];
+        int hr = fn(pActivate, &iid, &ppv);
+        pMediaSource = ppv;
+        return hr;
+    }
+
+    private static int ActivateShutdownObject(IntPtr pActivate)
+    {
+        var vtbl = *(IntPtr**)pActivate;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int>)vtbl[34];
+        return fn(pActivate);
+    }
+
+    private static int MediaSourceShutdown(IntPtr pMediaSource)
+    {
+        var vtbl = *(IntPtr**)pMediaSource;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int>)vtbl[12];
+        return fn(pMediaSource);
+    }
+
+    private static int ReaderGetNativeMediaType(IntPtr pReader, uint streamIndex, uint mediaTypeIndex, out IntPtr ppMediaType)
+    {
+        IntPtr tmp = IntPtr.Zero;
+        var vtbl = *(IntPtr**)pReader;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, uint, IntPtr*, int>)vtbl[5];
+        int hr = fn(pReader, streamIndex, mediaTypeIndex, &tmp);
+        ppMediaType = tmp;
+        return hr;
+    }
+
+    private static int ReaderGetCurrentMediaType(IntPtr pReader, uint streamIndex, out IntPtr ppMediaType)
+    {
+        IntPtr tmp = IntPtr.Zero;
+        var vtbl = *(IntPtr**)pReader;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, int>)vtbl[6];
+        int hr = fn(pReader, streamIndex, &tmp);
+        ppMediaType = tmp;
+        return hr;
+    }
+
+    private static int ReaderSetCurrentMediaType(IntPtr pReader, uint streamIndex, IntPtr pMediaType)
+    {
+        var vtbl = *(IntPtr**)pReader;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, int>)vtbl[7];
+        return fn(pReader, streamIndex, IntPtr.Zero, pMediaType);
+    }
+
+    private static int ReaderReadSample(
+        IntPtr pReader,
+        uint streamIndex,
+        uint controlFlags,
+        out uint actualStreamIndex,
+        out uint streamFlags,
+        out long timestamp,
+        out IntPtr ppSample)
+    {
+        uint aIdx = 0, sFlags = 0;
+        long ts = 0;
+        IntPtr samp = IntPtr.Zero;
+        var vtbl = *(IntPtr**)pReader;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, uint, uint*, uint*, long*, IntPtr*, int>)vtbl[9];
+        int hr = fn(pReader, streamIndex, controlFlags, &aIdx, &sFlags, &ts, &samp);
+        actualStreamIndex = aIdx;
+        streamFlags = sFlags;
+        timestamp = ts;
+        ppSample = samp;
+        return hr;
+    }
+
+    private static int ReaderGetService(IntPtr pReader, Guid riid, out IntPtr ppvObject)
+    {
+        Guid empty = Guid.Empty;
+        IntPtr tmp = IntPtr.Zero;
+        var vtbl = *(IntPtr**)pReader;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, Guid*, Guid*, IntPtr*, int>)vtbl[11];
+        int hr = fn(pReader, MF_SOURCE_READER_MEDIASOURCE, &empty, &riid, &tmp);
+        ppvObject = tmp;
+        return hr;
+    }
+
+    private static int SampleConvertToContiguousBuffer(IntPtr pSample, out IntPtr ppBuffer)
+    {
+        IntPtr tmp = IntPtr.Zero;
+        var vtbl = *(IntPtr**)pSample;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)vtbl[41];
+        int hr = fn(pSample, &tmp);
+        ppBuffer = tmp;
+        return hr;
+    }
+
+    private static int BufferLock(IntPtr pBuffer, out byte* ppbBuffer, out uint maxLen, out uint curLen)
+    {
+        byte* ptr = null;
+        uint m = 0, c = 0;
+        var vtbl = *(IntPtr**)pBuffer;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, byte**, uint*, uint*, int>)vtbl[3];
+        int hr = fn(pBuffer, &ptr, &m, &c);
+        ppbBuffer = ptr;
+        maxLen = m;
+        curLen = c;
+        return hr;
+    }
+
+    private static int BufferUnlock(IntPtr pBuffer)
+    {
+        var vtbl = *(IntPtr**)pBuffer;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int>)vtbl[4];
+        return fn(pBuffer);
+    }
+
+    private static int ControlGetRange(IntPtr pCtrl, int prop, out int min, out int max, out int step, out int def, out int caps)
+    {
+        int mn = 0, mx = 0, st = 0, df = 0, cp = 0;
+        var vtbl = *(IntPtr**)pCtrl;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int, int*, int*, int*, int*, int*, int>)vtbl[3];
+        int hr = fn(pCtrl, prop, &mn, &mx, &st, &df, &cp);
+        min = mn; max = mx; step = st; def = df; caps = cp;
+        return hr;
+    }
+
+    private static int ControlSet(IntPtr pCtrl, int prop, int val, int flags)
+    {
+        var vtbl = *(IntPtr**)pCtrl;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int, int, int, int>)vtbl[4];
+        return fn(pCtrl, prop, val, flags);
+    }
+
+    private static int ControlGet(IntPtr pCtrl, int prop, out int val, out int flags)
+    {
+        int v = 0, f = 0;
+        var vtbl = *(IntPtr**)pCtrl;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int, int*, int*, int>)vtbl[5];
+        int hr = fn(pCtrl, prop, &v, &f);
+        val = v; flags = f;
+        return hr;
+    }
+}

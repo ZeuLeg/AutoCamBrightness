@@ -71,6 +71,9 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == CameraWorker.Argument)
+            return CameraWorker.Run();
+
         var config = AppConfig.LoadOrCreate();
 
         for (int i = 0; i < args.Length - 1; i++)

@@ -72,7 +72,16 @@ public static unsafe class WebcamLightSensor
     [DllImport("mfreadwrite.dll", ExactSpelling = true)]
     private static extern int MFCreateSourceReaderFromMediaSource(IntPtr pMediaSource, IntPtr pAttributes, out IntPtr ppSourceReader);
 
-    public static List<string> ListCameraNames()
+    public static List<string> ListCameraNames() => CameraWorker.ListNames();
+
+    internal static List<string> ListCameraNamesInWorker(CameraDeadline deadline)
+    {
+        deadline.ThrowIfExpired();
+        if (CameraMeasurementGate.TryAcquire(out var lease) != CameraGateStatus.Acquired) return [];
+        using (lease) return EnumerateCameraNames(deadline);
+    }
+
+    private static List<string> EnumerateCameraNames(CameraDeadline deadline)
     {
         var names = new List<string>();
         if (MFStartup(MF_VERSION, MFSTARTUP_LITE) < 0)
@@ -94,6 +103,7 @@ public static unsafe class WebcamLightSensor
                 var devices = (IntPtr*)ppDevices;
                 for (int i = 0; i < (int)count; i++)
                 {
+                    deadline.ThrowIfExpired();
                     string? name = GetFriendlyName(devices[i]);
                     if (!string.IsNullOrWhiteSpace(name) && !names.Contains(name, StringComparer.OrdinalIgnoreCase))
                     {
@@ -123,9 +133,19 @@ public static unsafe class WebcamLightSensor
 
     public static bool TryMeasure(AppConfig config, out LightMeasurement? measurement, out string? error)
     {
+        var result = CameraWorker.Measure(config);
+        measurement = result.Ok ? result.Measurement : null;
+        error = result.Error;
+        return result.Ok && measurement is not null;
+    }
+
+    internal static bool TryMeasureInWorker(AppConfig config, CameraDeadline deadline,
+        out LightMeasurement? measurement, out string? error)
+    {
         measurement = null;
         error = null;
 
+        deadline.ThrowIfExpired();
         CameraGateStatus gateStatus = CameraMeasurementGate.TryAcquire(out var lease);
         if (gateStatus != CameraGateStatus.Acquired)
         {
@@ -147,12 +167,14 @@ public static unsafe class WebcamLightSensor
         {
             for (int attempt = 0; attempt < 3; attempt++)
             {
-                bool measured = TryMeasureOnce(config, out measurement, out error, out bool restoreFailed);
+                deadline.ThrowIfExpired();
+                bool measured = TryMeasureOnce(config, deadline, out measurement, out error, out bool restoreFailed);
                 if (restoreFailed)
                 {
                     measurement = null;
                     return false; // Never retry with uncertain camera state.
                 }
+                deadline.ThrowIfExpired();
                 if (measured) return true;
                 if (attempt < 2) Thread.Sleep(700);
             }
@@ -160,7 +182,7 @@ public static unsafe class WebcamLightSensor
         }
     }
 
-    private static bool TryMeasureOnce(AppConfig config, out LightMeasurement? measurement,
+    private static bool TryMeasureOnce(AppConfig config, CameraDeadline deadline, out LightMeasurement? measurement,
         out string? error, out bool restoreFailed)
     {
         measurement = null;
@@ -189,6 +211,7 @@ public static unsafe class WebcamLightSensor
 
         try
         {
+            deadline.ThrowIfExpired();
             hr = MFCreateAttributes(out pEnumAttr, 1);
             if (hr < 0)
             {
@@ -203,6 +226,7 @@ public static unsafe class WebcamLightSensor
                 return false;
             }
 
+            deadline.ThrowIfExpired();
             hr = MFEnumDeviceSources(pEnumAttr, out ppDevices, out deviceCount);
             if (hr < 0 || deviceCount == 0 || ppDevices == IntPtr.Zero)
             {
@@ -214,6 +238,7 @@ public static unsafe class WebcamLightSensor
             var cameras = new List<CameraCandidate>();
             for (int i = 0; i < (int)deviceCount; i++)
             {
+                deadline.ThrowIfExpired();
                 string name = GetFriendlyName(devices[i]) ?? $"Camera #{i}";
                 bool? hardware = AttrGetUINT32(devices[i], MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_HW_SOURCE,
                     out uint hw) >= 0 ? hw != 0 : null;
@@ -246,6 +271,7 @@ public static unsafe class WebcamLightSensor
             selectedIndex = selection.Camera.Index;
             string selectedName = selection.Camera.Name;
 
+            deadline.ThrowIfExpired();
             hr = ActivateMediaSource(devices[selectedIndex], out pMediaSource);
             if (hr < 0 || pMediaSource == IntPtr.Zero)
             {
@@ -270,6 +296,7 @@ public static unsafe class WebcamLightSensor
                 AttrSetUINT32(pReaderAttr, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
             }
 
+            deadline.ThrowIfExpired();
             hr = MFCreateSourceReaderFromMediaSource(pMediaSource, pReaderAttr, out pSourceReader);
             if (hr < 0 || pSourceReader == IntPtr.Zero)
             {
@@ -277,7 +304,9 @@ public static unsafe class WebcamLightSensor
                 return false;
             }
 
+            deadline.ThrowIfExpired();
             ConfigureOptimalVideoFormat(pSourceReader, out int width, out int height, out Guid activeSubtype);
+            deadline.ThrowIfExpired();
             if (width <= 0 || height <= 0)
             {
                 error = I18n.T("Could not read webcam video resolution.", "Kamera görüntü çözünürlüğü okunamadı.");
@@ -296,7 +325,7 @@ public static unsafe class WebcamLightSensor
 
                 if (config.UseFixedExposureIfSupported)
                 {
-                    var status = TryConfigureControl(controls, pCamControl, CameraControl_Exposure,
+                    var status = TryConfigureControl(controls, deadline, pCamControl, CameraControl_Exposure,
                         "Exposure", config.FixedExposureLog2Sec, out int targetExp);
                     if (status == CameraControlApplyStatus.Failed)
                     {
@@ -314,7 +343,7 @@ public static unsafe class WebcamLightSensor
             if (ReaderGetService(pSourceReader, IID_IAMVideoProcAmp, out pProcAmp) >= 0 &&
                 pProcAmp != IntPtr.Zero)
             {
-                if (usedManualExposure && TryConfigureControl(controls, pProcAmp,
+                if (usedManualExposure && TryConfigureControl(controls, deadline, pProcAmp,
                         VideoProcAmp_Gain, "Gain", null, out _) == CameraControlApplyStatus.Failed)
                 {
                     error = ControlApplyError("Gain");
@@ -323,13 +352,13 @@ public static unsafe class WebcamLightSensor
 
                 if (config.LockBacklightAndWhiteBalance)
                 {
-                    if (TryConfigureControl(controls, pProcAmp, VideoProcAmp_BacklightCompensation,
+                    if (TryConfigureControl(controls, deadline, pProcAmp, VideoProcAmp_BacklightCompensation,
                             "Backlight", 0, out _) == CameraControlApplyStatus.Failed)
                     {
                         error = ControlApplyError("Backlight");
                         return false;
                     }
-                    if (TryConfigureControl(controls, pProcAmp, VideoProcAmp_WhiteBalance,
+                    if (TryConfigureControl(controls, deadline, pProcAmp, VideoProcAmp_WhiteBalance,
                             "White balance", null, out _) == CameraControlApplyStatus.Failed)
                     {
                         error = ControlApplyError("White balance");
@@ -357,6 +386,7 @@ public static unsafe class WebcamLightSensor
 
             for (int iter = 0; iter < maxReadAttempts && collected < config.SampleFrames; iter++)
             {
+                deadline.ThrowIfExpired();
                 hr = ReaderReadSample(
                     pSourceReader,
                     MF_SOURCE_READER_FIRST_VIDEO_STREAM,
@@ -368,12 +398,14 @@ public static unsafe class WebcamLightSensor
 
                 if (hr < 0)
                 {
+                    SafeRelease(ref pSample);
                     error = I18n.T($"Failed to read frame from webcam (0x{hr:X8}).", $"Kameradan kare okunamadı (0x{hr:X8}).");
                     return false;
                 }
 
                 if (pSample == IntPtr.Zero)
                 {
+                    deadline.ThrowIfExpired();
                     if ((streamFlags & 0x00000001) != 0)
                     {
                         error = I18n.T("Webcam reported a stream error.", "Kamera akış hatası bildirdi.");
@@ -385,6 +417,7 @@ public static unsafe class WebcamLightSensor
 
                 try
                 {
+                    deadline.ThrowIfExpired();
                     if (!AnalyzeSampleFrame(
                             pSample,
                             width,
@@ -446,6 +479,7 @@ public static unsafe class WebcamLightSensor
                 }
             }
 
+            deadline.ThrowIfExpired();
             if (collected == 0)
             {
                 error = I18n.T("Could not capture any valid video frame from webcam.", "Kameradan geçerli görüntü karesi alınamadı.");
@@ -556,9 +590,10 @@ public static unsafe class WebcamLightSensor
         $"Kamera ayarı uygulanıp doğrulanamadı ({name}).");
 
     private static CameraControlApplyStatus TryConfigureControl(CameraControlTransaction controls,
-        IntPtr control, int property, string name, int? requested, out int target)
+        CameraDeadline deadline, IntPtr control, int property, string name, int? requested, out int target)
     {
         target = 0;
+        deadline.ThrowIfExpired();
         if (ControlGetRange(control, property, out int min, out int max, out int step,
                 out int def, out int caps) < 0 || min > max || (caps & Flags_Manual) == 0)
             return CameraControlApplyStatus.Unavailable;
@@ -573,7 +608,7 @@ public static unsafe class WebcamLightSensor
             ? new CameraControlState(val, flags) : null;
         bool Write(CameraControlState state) => ControlSet(control, property, state.Value, state.Mode) >= 0;
 
-        return controls.TryApply(name, Read, Write, new CameraControlState(target, Flags_Manual), min, max);
+        return controls.TryApply(name, Read, Write, new CameraControlState(target, Flags_Manual), min, max, deadline.ThrowIfExpired);
     }
 
     private static double ComputeEstimatedLux(

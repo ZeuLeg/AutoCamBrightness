@@ -9,5 +9,7 @@
     <Compile Include="../CameraSelection.cs" Link="CameraSelection.cs" />
     <Compile Include="../CameraMeasurementGate.cs" Link="CameraMeasurementGate.cs" />
     <Compile Include="../CameraControlTransaction.cs" Link="CameraControlTransaction.cs" />
+    <Compile Include="../BoundedWorkerProcess.cs" Link="BoundedWorkerProcess.cs" />
+    <Compile Include="../CameraDeadline.cs" Link="CameraDeadline.cs" />
   </ItemGroup>
 </Project>

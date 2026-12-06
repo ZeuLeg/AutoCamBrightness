@@ -1,4 +1,30 @@
 using AutoCamBrightness;
+using System.Diagnostics;
+using System.Reflection;
+using System.Text;
+
+// Synthetic IPC peer only: never opens a camera. Tests exercise the same
+// transport and process lifecycle that production uses.
+if (args.Length >= 1 && args[0] == "--test-worker")
+{
+    using var input = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8);
+    string? request = input.ReadLine();
+    if (request is null) return 2;
+    if (args.Length == 3 && args[1] == "slow")
+    {
+        // This marker proves the caller did not forcibly terminate the peer.
+        Thread.Sleep(1500);
+        File.WriteAllText(args[2], "cleanup complete");
+    }
+    try
+    {
+        using var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
+        output.WriteLine(request);
+        output.Flush();
+    }
+    catch (IOException) { }
+    return 0;
+}
 
 var physical = new CameraCandidate(1, "USB2.0 HD UVC WebCam", true, "USB");
 var droid = new CameraCandidate(0, "DroidCam Video", true, "ROOT");
@@ -200,5 +226,59 @@ if (OperatingSystem.IsWindows())
     });
 }
 
+Assert("Expired deadline prevents camera mutation before journaling", () =>
+{
+    var tx = new CameraControlTransaction();
+    int writes = 0;
+    try
+    {
+        tx.TryApply("exposure", () => manual, _ => { writes++; return true; },
+            target, 0, 100, new CameraDeadline(Environment.TickCount64 - 1).ThrowIfExpired);
+        return false;
+    }
+    catch (OperationCanceledException)
+    {
+        return writes == 0 && tx.Restore().VerifiedCount == 0;
+    }
+});
+Assert("Monotonic deadline expires", () =>
+{
+    var deadline = CameraDeadline.After(50);
+    Thread.Sleep(100);
+    return deadline.IsExpired;
+});
+ProcessStartInfo TestPeer(params string[] arguments)
+{
+    string exe = Environment.ProcessPath!;
+    var start = new ProcessStartInfo(exe);
+    if (Path.GetFileNameWithoutExtension(exe).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        start.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
+    start.ArgumentList.Add("--test-worker");
+    foreach (string arg in arguments) start.ArgumentList.Add(arg);
+    return start;
+}
+Assert("Worker round trip returns exact UTF8 data", () =>
+{
+    var result = BoundedWorkerProcess.Run(TestPeer(), "ölçüm-test", 10000);
+    return result.Status == WorkerProcessStatus.Completed && result.ExitCode == 0 &&
+        result.Output?.Trim() == "ölçüm-test";
+});
+Assert("Worker timeout discards late result without killing cleanup", () =>
+{
+    string marker = Path.Combine(Path.GetTempPath(), "AutoCamBrightness-test-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        var clock = Stopwatch.StartNew();
+        var result = BoundedWorkerProcess.Run(TestPeer("slow", marker), "late-result", 500);
+        long elapsed = clock.ElapsedMilliseconds;
+        bool cleaned = SpinWait.SpinUntil(() => File.Exists(marker), 10000);
+        return result.Status == WorkerProcessStatus.TimedOut && result.Output is null &&
+            elapsed < 3000 && cleaned && File.ReadAllText(marker) == "cleanup complete";
+    }
+    finally { if (File.Exists(marker)) File.Delete(marker); }
+});
+Assert("Oversized worker request rejected before launch", () =>
+    BoundedWorkerProcess.Run(TestPeer(), new string('x', 256 * 1024 + 1), 10000).Status
+        == WorkerProcessStatus.Failed);
 Console.WriteLine($"Reliability regression suite: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;

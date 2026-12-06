@@ -23,7 +23,8 @@ internal sealed class CameraControlTransaction
     private readonly List<Entry> _journal = [];
 
     internal CameraControlApplyStatus TryApply(string name, Func<CameraControlState?> read,
-        Func<CameraControlState, bool> write, CameraControlState target, int min, int max)
+        Func<CameraControlState, bool> write, CameraControlState target, int min, int max,
+        Action? beforeWrite = null)
     {
         var original = read();
         if (original is not { IsValid: true } snapshot ||
@@ -32,6 +33,8 @@ internal sealed class CameraControlTransaction
             return CameraControlApplyStatus.Unavailable;
 
         if (target.Matches(snapshot)) return CameraControlApplyStatus.Applied;
+
+        beforeWrite?.Invoke();
 
         // Journal before Set: even a failed driver call may have changed state.
         _journal.Add(new Entry(name, snapshot, read, write));

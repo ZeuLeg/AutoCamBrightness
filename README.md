@@ -27,6 +27,8 @@ Automatic selection checks Windows Plug and Play device information and excludes
 
 Measurement is serialized across AutoCamBrightness processes in the same Windows session (GUI and scheduled/CLI runs). If the lock is busy, measurement is skipped. Camera settings are changed only when a restorable original value and mode are available; changes and restoration are checked by readback. If restoration cannot be verified, the measurement fails without applying screen brightness. This does not guarantee restoration after forced termination or protect against unrelated camera applications.
 
+Camera enumeration and measurement run in short-lived isolated child processes. Measurement has a 10-second cooperative deadline plus up to 2 seconds for cleanup; enumeration waits at most 5 seconds. The caller rejects timed-out results and does not force-kill the child, allowing camera settings to be restored if a blocked driver eventually returns. A permanently hung driver can still hold the camera and lock until recovery or restart; the application does not promise hard native cancellation.
+
 Run the hardware-independent regression suite with `dotnet run --project tests/AutoCamBrightness.Tests.csproj -c Release`.
 
 ### Requirements

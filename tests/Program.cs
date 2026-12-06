@@ -620,6 +620,21 @@ Assert("Captured controls are not written without a mutation", () =>
     tx.Capture("gain", () => manual, _ => { writes++; return true; }, 0, 100);
     return tx.Restore().VerifiedCount == 0 && writes == 0;
 });
+Assert("Modern standard energy saver overrides legacy false", () =>
+    PowerPolicy.ResolveSaver(false, true, 1) == true);
+Assert("Modern high savings overrides legacy false", () =>
+    PowerPolicy.ResolveSaver(false, true, 2) == true);
+Assert("Modern off with legacy off allows normal policy", () =>
+    PowerPolicy.ResolveSaver(false, true, 0) == false);
+Assert("Modern unknown does not silently permit writes", () =>
+    PowerPolicy.ResolveSaver(false, true, -1) is null &&
+    PowerPolicy.ResolveSaver(false, true, 3) is null &&
+    PowerPolicy.ResolveSaver(null, true, 0) is null);
+Assert("Legacy on remains conservative when modern status differs", () =>
+    PowerPolicy.ResolveSaver(true, true, 0) == true);
+Assert("Older Windows retains legacy status", () =>
+    PowerPolicy.ResolveSaver(false, false, -1) == false &&
+    PowerPolicy.ResolveSaver(true, false, -1) == true);
 Console.WriteLine($"Reliability regression suite: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;
 

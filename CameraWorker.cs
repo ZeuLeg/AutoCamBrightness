@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace AutoCamBrightness;
 
-internal sealed record CameraWorkerRequest(string Operation, long Deadline, AppConfig? Config);
+internal sealed record CameraWorkerRequest(string Operation, long Deadline, AppConfig? Config, string Language);
 internal sealed record CameraWorkerReply(bool Ok, LightMeasurement? Measurement, List<string>? Cameras, string? Error);
 
 internal static class CameraWorker
@@ -38,7 +38,7 @@ internal static class CameraWorker
         }
         start.ArgumentList.Add(Argument);
         long expires = CameraDeadline.After(timeoutMs - CleanupGraceMs).ExpiresAt;
-        string json = JsonSerializer.Serialize(new CameraWorkerRequest(operation, expires, config));
+        string json = JsonSerializer.Serialize(new CameraWorkerRequest(operation, expires, config, I18n.IsTr ? "tr" : "en"));
         WorkerProcessResult result = BoundedWorkerProcess.Run(start, json, timeoutMs);
         if (result.Status == WorkerProcessStatus.TimedOut)
             return new(false, null, null, DeadlineError);
@@ -76,11 +76,13 @@ internal static class CameraWorker
             if (request.Operation == "measure" && request.Config is not null)
             {
                 request.Config.Validate();
+                I18n.ApplyLanguageSetting(request.Language == "tr" ? "tr" : "en");
                 bool ok = WebcamLightSensor.TryMeasureInWorker(request.Config, deadline, out var measurement, out string? error);
                 reply = new(ok, ok ? measurement : null, null, error);
             }
             else if (request.Operation == "list")
             {
+                I18n.ApplyLanguageSetting(request.Language == "tr" ? "tr" : "en");
                 reply = new(true, null, WebcamLightSensor.ListCameraNamesInWorker(deadline), null);
             }
             else return 2;

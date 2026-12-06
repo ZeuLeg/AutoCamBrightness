@@ -47,3 +47,30 @@ jobs:
             throw 'Help command timed out'
           }
           if ($process.ExitCode -ne 0) { throw "Help command failed: $($process.ExitCode)" }
+      - name: Check standalone camera worker IPC without capture
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'AutoCamBrightness-baseline/AutoCamBrightness.exe'
+          $start = [System.Diagnostics.ProcessStartInfo]::new($exe)
+          $start.ArgumentList.Add('--camera-worker')
+          $start.UseShellExecute = $false
+          $start.CreateNoWindow = $true
+          $start.RedirectStandardInput = $true
+          $start.RedirectStandardOutput = $true
+          $start.RedirectStandardError = $true
+          $start.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+          $process = [System.Diagnostics.Process]::Start($start)
+          try {
+            $request = @{ Operation = 'list'; Deadline = [Environment]::TickCount64 + 8000; Config = $null; Language = 'en' } | ConvertTo-Json -Compress
+            $process.StandardInput.WriteLine($request)
+            $process.StandardInput.Close()
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(10000)) { throw 'Standalone enumeration worker timed out' }
+            if ($process.ExitCode -ne 0) { throw "Worker failed: $($process.ExitCode) $($stderr.Result)" }
+            $reply = $stdout.Result | ConvertFrom-Json
+            if (-not $reply.Ok -or $null -eq $reply.Cameras) { throw 'Invalid worker reply' }
+            Write-Host "Standalone worker IPC OK (enumerated $(@($reply.Cameras).Count) cameras; no capture)"
+          } finally {
+            $process.Dispose()
+          }

@@ -1,0 +1,138 @@
+name: Publish v1.1.0-beta.1 from verified main
+
+on:
+  push:
+    branches: [release/v1.1.0-beta.1]
+    paths: [.github/workflows/beta-release.yml]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: acb-release-v1.1.0-beta.1
+  cancel-in-progress: false
+
+jobs:
+  beta:
+    if: github.repository == 'ZeuLeg/AutoCamBrightness' && github.ref == 'refs/heads/release/v1.1.0-beta.1'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      RELEASE_TAG: v1.1.0-beta.1
+      SOURCE_SHA: aed31a930f2ea6817f3ef9702f509f706ca18d87
+    steps:
+      - name: Check out exact tested application source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: aed31a930f2ea6817f3ef9702f509f706ca18d87
+          persist-credentials: false
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: global.json
+      - name: Build and test exact source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne $env:SOURCE_SHA) { throw 'Source mismatch' }
+          if ((git rev-parse 'HEAD^{tree}').Trim() -ne '9cf07d9848e26c8e25aed2afba1dcca54f130253') { throw 'Source tree mismatch' }
+          dotnet run --project tests/AutoCamBrightness.Tests.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed' }
+          & ./build.ps1 -OutDir (Join-Path $env:RUNNER_TEMP 'acb-publish')
+      - name: Package verified Windows x64 beta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'acb-release'
+          $stage = Join-Path $out 'stage'
+          New-Item -ItemType Directory $stage | Out-Null
+          $exe = Join-Path $env:RUNNER_TEMP 'acb-publish/AutoCamBrightness.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList '--help' -PassThru
+          if (!$p.WaitForExit(15000) -or $p.ExitCode -ne 0) { throw 'Executable smoke test failed' }
+          Copy-Item -LiteralPath $exe -Destination $stage
+          foreach ($name in @('LICENSE','README.md','PRIVACY.md')) { Copy-Item -LiteralPath $name -Destination $stage }
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  AutoCamBrightness.exe" | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Encoding utf8
+          $notes = @'
+          ## AutoCamBrightness v1.1.0-beta.1
+
+          **Windows x64 pre-release.** First beta of the reliability changes in this fork; not a stable or Microsoft Store-certified release.
+
+          - Safer physical webcam selection, bounded camera workers and verified camera-control restoration.
+          - Verified brightness writes, four transition modes, manual override protection.
+          - Configurable battery ceiling and Windows Energy Saver policy.
+          - Atomic settings/state files, stricter CLI and verified Task Scheduler management.
+
+          Download and extract the win-x64 ZIP to a writable folder, then run AutoCamBrightness.exe. Task registration is optional. The executable is unsigned; do not bypass security warnings for untrusted downloads. The ZIP includes the MIT license, documentation, privacy policy and executable checksum. The separate SHA256SUMS.txt verifies the ZIP.
+
+          [Main CI](https://github.com/ZeuLeg/AutoCamBrightness/actions/runs/47654652147): 107 regression tests, zero build errors/warnings, task lifecycle and signed test MSIX installation/alias/removal on a disposable runner. Physical camera, brightness and power-policy checks were performed on one laptop with earlier builds of the same application source. This release binary is newly built by GitHub Actions from the verified source.
+
+          Other physical hardware, alternate display backends, installed MSIX physical capture/display writes, actual power changes mid-transition, subjective smoothness and battery-life benefits remain unverified. Native driver calls may outlive their deadline; forced termination can prevent restoration. Report reproducible issues without sharing personal information, secrets or camera images.
+
+          Source: aed31a930f2ea6817f3ef9702f509f706ca18d87
+          Changes: https://github.com/ZeuLeg/AutoCamBrightness/pull/1
+
+          ## Türkçe
+
+          Bu sürüm Windows x64 için **beta** sürümüdür; kararlı veya Microsoft Store onaylı değildir. Kamera seçimi, doğrulanmış parlaklık geçişleri, pil ve Enerji Tasarrufu politikası, manuel müdahale koruması ve görev zamanlayıcı güvenilirliği geliştirildi.
+
+          ZIP'i yazılabilir bir klasöre çıkarıp AutoCamBrightness.exe dosyasını çalıştırın. Otomatik görev kurulumu isteğe bağlıdır. EXE imzasızdır. ZIP bütünlüğünü ayrı SHA256SUMS.txt dosyasıyla doğrulayabilirsiniz.
+
+          107 regresyon testi geçti; fiziksel donanım doğrulaması tek bilgisayarla sınırlıdır. Farklı donanım, kurulu MSIX ile fiziksel ölçüm, aktif geçişte güç kaynağı değişimi, algılanan akıcılık ve pil ömrü kazanımı henüz doğrulanmadı. Sorun bildirirken kişisel bilgi, secret veya kamera görüntüsü paylaşmayın.
+          '@
+          $notes | Set-Content -LiteralPath (Join-Path $stage 'RELEASE-NOTES.md') -Encoding utf8
+          $notes | Set-Content -LiteralPath (Join-Path $out 'RELEASE-NOTES.md') -Encoding utf8
+          $zip = Join-Path $out "AutoCamBrightness-$($env:RELEASE_TAG)-win-x64.zip"
+          $files = @(Get-ChildItem -LiteralPath $stage -File)
+          if ($files.Count -ne 6) { throw 'Unexpected staging entries' }
+          Compress-Archive -LiteralPath $files.FullName -DestinationPath $zip -CompressionLevel Optimal
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            if ($archive.Entries.Count -ne $files.Count) { throw 'ZIP entry count mismatch' }
+            foreach ($file in $files) {
+              $entry = $archive.GetEntry($file.Name)
+              if (!$entry) { throw "Missing $($file.Name)" }
+              $stream = $entry.Open()
+              try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash } finally { $stream.Dispose() }
+              if ($actual -ne (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash) { throw "ZIP entry mismatch: $($file.Name)" }
+            }
+          } finally { $archive.Dispose() }
+          $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$zipHash  $([IO.Path]::GetFileName($zip))" | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding utf8
+          Write-Host "EXE_SHA256=$hash ZIP_SHA256=$zipHash"
+      - name: Create draft, validate uploaded digests, publish pre-release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = $env:RELEASE_TAG
+          $out = Join-Path $env:RUNNER_TEMP 'acb-release'
+          $zip = Join-Path $out "AutoCamBrightness-$tag-win-x64.zip"
+          $sum = Join-Path $out 'SHA256SUMS.txt'
+          $notes = Join-Path $out 'RELEASE-NOTES.md'
+          $main = gh api "repos/$repo/git/ref/heads/main" --jq '.object.sha'
+          if ($LASTEXITCODE -ne 0 -or $main -ne $env:SOURCE_SHA) { throw 'Main changed or read failed' }
+          $list = gh release list --repo $repo --limit 100 --json tagName | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $list.tagName -contains $tag) { throw 'Release exists or listing failed; do not overwrite' }
+          $refs = gh api "repos/$repo/git/matching-refs/tags/$tag" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or @($refs | Where-Object ref -eq "refs/tags/$tag").Count -ne 0) { throw 'Tag exists or ref check failed' }
+          gh release create $tag --repo $repo --target $env:SOURCE_SHA --title "AutoCamBrightness $tag" --notes-file $notes --draft --prerelease $zip $sum
+          if ($LASTEXITCODE -ne 0) { throw 'Draft creation/upload failed; inspect existing release' }
+          $release = gh api "repos/$repo/releases?per_page=100" | ConvertFrom-Json | Where-Object tag_name -eq $tag
+          if ($LASTEXITCODE -ne 0 -or @($release).Count -ne 1 -or !$release.draft -or !$release.prerelease -or $release.target_commitish -ne $env:SOURCE_SHA -or @($release.assets).Count -ne 2) { throw 'Draft metadata mismatch; leave unpublished' }
+          foreach ($path in @($zip,$sum)) {
+            $asset = @($release.assets | Where-Object name -eq ([IO.Path]::GetFileName($path)))
+            $expectedDigest = 'sha256:' + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($asset.Count -ne 1 -or $asset[0].state -ne 'uploaded' -or $asset[0].size -ne (Get-Item -LiteralPath $path).Length -or $asset[0].digest -ne $expectedDigest) { throw "Asset integrity check failed: $path; leave draft unpublished" }
+            Write-Host "Verified $($asset[0].name) $($asset[0].digest)"
+          }
+          gh release edit $tag --repo $repo --draft=false --prerelease --latest=false
+          if ($LASTEXITCODE -ne 0) { throw 'Publication command failed; inspect state before retrying' }
+          $published = gh api "repos/$repo/releases/tags/$tag" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $published.draft -or !$published.prerelease -or $published.id -ne $release.id) { throw 'Published metadata mismatch' }
+          $actualRef = gh api "repos/$repo/git/ref/tags/$tag" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $actualRef.object.type -ne 'commit' -or $actualRef.object.sha -ne $env:SOURCE_SHA) { throw 'Published tag mismatch' }
+          Write-Host "Published verified pre-release: $($published.html_url)"

@@ -9,7 +9,7 @@ public static class BrightnessController
     internal static bool TryGetBrightnessStatus(out int currentBrightness, out string? backendName,
         out int[] levels, out string? error)
     {
-        var reply = BrightnessWorker.Execute(false, 0, false);
+        var reply = BrightnessWorker.Execute(false, 0, BrightnessTransitionMode.Instant, null);
         currentBrightness = reply.Applied;
         backendName = reply.Backend;
         levels = reply.Levels ?? [];
@@ -21,9 +21,14 @@ public static class BrightnessController
         TrySetBrightness(targetBrightness, currentBrightness, smooth, out _, out error);
 
     public static bool TrySetBrightness(int targetBrightness, int? currentBrightness, bool smooth,
+        out int appliedBrightness, out string? error) =>
+        TrySetBrightness(targetBrightness, currentBrightness, smooth ? BrightnessTransitionMode.Fast : BrightnessTransitionMode.Instant,
+            out appliedBrightness, out error);
+
+    public static bool TrySetBrightness(int targetBrightness, int? currentBrightness, BrightnessTransitionMode mode,
         out int appliedBrightness, out string? error)
     {
-        var reply = BrightnessWorker.Execute(true, Math.Clamp(targetBrightness, 0, 100), smooth);
+        var reply = BrightnessWorker.Execute(true, Math.Clamp(targetBrightness, 0, 100), mode, currentBrightness);
         appliedBrightness = reply.Applied;
         error = reply.Error;
         return reply.Ok;
@@ -56,8 +61,8 @@ public static class BrightnessController
                 deadline.ThrowIfExpired();
                 return new(true, snapshot!.Current, backend.Name, snapshot.Levels, null);
             }
-            bool ok = BrightnessPolicy.TryApply(backend, request.Target, request.Smooth, out int applied,
-                out error, checkDeadline: deadline.ThrowIfExpired);
+            bool ok = BrightnessPolicy.TryApply(backend, request.Target, request.Mode, out int applied,
+                out error, checkDeadline: deadline.ThrowIfExpired, expectedInitial: request.Expected);
             return new(ok, applied, backend.Name, null, error);
         }
     }

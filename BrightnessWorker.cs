@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace AutoCamBrightness;
 
-internal sealed record BrightnessRequest(bool Write, int Target, bool Smooth, long Deadline);
+internal sealed record BrightnessRequest(bool Write, int Target, BrightnessTransitionMode Mode, int? Expected, long Deadline);
 internal sealed record BrightnessReply(bool Ok, int Applied, string? Backend, int[]? Levels, string? Error);
 
 internal static class BrightnessWorker
@@ -12,9 +12,9 @@ internal static class BrightnessWorker
     internal const string Argument = "--brightness-worker";
     private static BrightnessReply Failure(string error) => new(false, -1, null, null, error);
 
-    internal static BrightnessReply Execute(bool write, int target, bool smooth)
+    internal static BrightnessReply Execute(bool write, int target, BrightnessTransitionMode mode, int? expected)
     {
-        int timeout = write ? 10000 : 5000;
+        int timeout = !write ? 5000 : mode is BrightnessTransitionMode.Natural or BrightnessTransitionMode.Subtle ? 40000 : 10000;
         string? exe = Environment.ProcessPath;
         if (string.IsNullOrEmpty(exe)) return Failure("Cannot locate brightness worker.");
         var start = new ProcessStartInfo(exe) { WorkingDirectory = AppContext.BaseDirectory };
@@ -25,7 +25,7 @@ internal static class BrightnessWorker
             start.ArgumentList.Add(assembly);
         }
         start.ArgumentList.Add(Argument);
-        string request = JsonSerializer.Serialize(new BrightnessRequest(write, target, smooth,
+        string request = JsonSerializer.Serialize(new BrightnessRequest(write, target, mode, expected,
             CameraDeadline.After(timeout - 500).ExpiresAt));
         var result = BoundedWorkerProcess.Run(start, request, timeout);
         if (result.Status == WorkerProcessStatus.TimedOut)
@@ -46,8 +46,8 @@ internal static class BrightnessWorker
             string? json = input.ReadLine();
             if (string.IsNullOrWhiteSpace(json) || json.Length > 4096) return 2;
             var request = JsonSerializer.Deserialize<BrightnessRequest>(json);
-            if (request is null || request.Deadline - Environment.TickCount64 is <= 0 or > 10000 ||
-                request.Target is < 0 or > 100) return 2;
+            if (request is null || !Enum.IsDefined(request.Mode) || request.Deadline - Environment.TickCount64 is <= 0 or > 40000 ||
+                request.Target is < 0 or > 100 || request.Expected is < 0 or > 100) return 2;
             reply = BrightnessController.ExecuteInWorker(request);
         }
         catch (OperationCanceledException) { reply = Failure("Brightness deadline expired; display state may have changed."); }

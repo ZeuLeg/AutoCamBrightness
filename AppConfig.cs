@@ -64,6 +64,9 @@ public sealed class AppConfig
     public int MaxBrightness { get; set; } = 100;
     public int MinChangeThreshold { get; set; } = 2;
     public bool SmoothTransition { get; set; } = true;
+    public BrightnessTransitionMode TransitionMode { get; set; } = BrightnessTransitionMode.Natural;
+    [JsonIgnore]
+    public BrightnessTransitionMode EffectiveTransitionMode => SmoothTransition ? TransitionMode : BrightnessTransitionMode.Instant;
     public int WakeDelayMs { get; set; } = 1200;
     public int CooldownSeconds { get; set; } = 12;
     public bool EnableLogging { get; set; } = true;
@@ -168,6 +171,7 @@ public sealed class AppConfig
         FixedExposureLog2Sec = Math.Clamp(FixedExposureLog2Sec, -11, -1);
         PeripheryWeightPercent = Math.Clamp(PeripheryWeightPercent, 0, 100);
 
+        if (!Enum.IsDefined(TransitionMode)) throw new JsonException("Unknown brightness transition mode.");
         MinBrightness = Math.Clamp(MinBrightness, 0, 100);
         MaxBrightness = Math.Clamp(MaxBrightness, MinBrightness, 100);
         MinChangeThreshold = Math.Clamp(MinChangeThreshold, 0, 25);

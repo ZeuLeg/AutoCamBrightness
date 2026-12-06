@@ -91,7 +91,8 @@ internal sealed class GuiForm : Form
     private NumericUpDown _numMaxBrightness = null!;
     private Label _lblMinThreshold = null!;
     private NumericUpDown _numMinThreshold = null!;
-    private CheckBox _chkSmooth = null!;
+    private ComboBox _cmbTransition = null!;
+    private Label _lblTransition = null!;
     private Label _lblWakeDelay = null!;
     private NumericUpDown _numWakeDelay = null!;
     private Label _lblCooldown = null!;
@@ -850,8 +851,8 @@ internal sealed class GuiForm : Form
         _numMinThreshold = new NumericUpDown { Minimum = 0, Maximum = 25, Value = 2 };
         _lblMinThreshold = AddRow(_numMinThreshold);
 
-        _chkSmooth = new CheckBox();
-        AddCheckRow(_chkSmooth);
+        _cmbTransition = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        _lblTransition = AddRow(_cmbTransition);
 
         _numWakeDelay = new NumericUpDown { Minimum = 0, Maximum = 15000, Increment = 100, Value = 1200 };
         _lblWakeDelay = AddRow(_numWakeDelay);
@@ -1050,7 +1051,13 @@ internal sealed class GuiForm : Form
             _lblMinThreshold.Text = I18n.T(
                 "Minimum Change Threshold (% — ignore smaller changes):",
                 "Minimum Değişim Eşiği (% — Fark bundan küçükse dokunma):");
-            _chkSmooth.Text = I18n.T("Smooth brightness transition", "Parlaklığı yumuşak (kademeli) geçişle değiştir");
+            _lblTransition.Text = I18n.T("Brightness transition:", "Parlaklık geçişi:");
+            int transitionIndex = _cmbTransition.SelectedIndex >= 0 ? _cmbTransition.SelectedIndex : (int)_config.EffectiveTransitionMode;
+            _cmbTransition.Items.Clear();
+            _cmbTransition.Items.AddRange(I18n.IsTr
+                ? new object[] { "Anında", "Hızlı", "Doğal (5–20 sn)", "Çok yavaş (15–30 sn)" }
+                : new object[] { "Instant", "Fast", "Natural (5–20 s)", "Subtle (15–30 s)" });
+            _cmbTransition.SelectedIndex = Math.Clamp(transitionIndex, 0, 3);
             _lblWakeDelay.Text = I18n.T("Startup / Wake Delay (ms):", "Açılış / Uykudan Uyanış Gecikmesi (ms):");
             _lblCooldown.Text = I18n.T("Auto-Trigger Cooldown (sec):", "Otomatik Tetikleme Cooldown Süresi (sn):");
 
@@ -1100,7 +1107,7 @@ internal sealed class GuiForm : Form
             _numMinBrightness.Value = Math.Clamp(_config.MinBrightness, 0, 100);
             _numMaxBrightness.Value = Math.Clamp(_config.MaxBrightness, 0, 100);
             _numMinThreshold.Value = Math.Clamp(_config.MinChangeThreshold, 0, 25);
-            _chkSmooth.Checked = _config.SmoothTransition;
+            if (_cmbTransition.Items.Count > 0) _cmbTransition.SelectedIndex = (int)_config.EffectiveTransitionMode;
             _numWakeDelay.Value = Math.Clamp(_config.WakeDelayMs, 0, 15000);
             _numCooldown.Value = Math.Clamp(_config.CooldownSeconds, 0, 300);
             _chkPeriodicEnabled.Checked = _config.PeriodicEnabled;
@@ -1376,7 +1383,8 @@ internal sealed class GuiForm : Form
         _config.MinBrightness = minB;
         _config.MaxBrightness = maxB;
         _config.MinChangeThreshold = (int)_numMinThreshold.Value;
-        _config.SmoothTransition = _chkSmooth.Checked;
+        _config.TransitionMode = (BrightnessTransitionMode)Math.Clamp(_cmbTransition.SelectedIndex, 0, 3);
+        _config.SmoothTransition = _config.TransitionMode != BrightnessTransitionMode.Instant;
         _config.WakeDelayMs = (int)_numWakeDelay.Value;
         _config.CooldownSeconds = (int)_numCooldown.Value;
         _config.LuxCalibrationScaleK = (double)_numLuxScaleK.Value;
@@ -1615,7 +1623,7 @@ internal sealed class GuiForm : Form
                 m);
         }
 
-        if (!BrightnessController.TrySetBrightness(target, gotCur ? cur : null, config.SmoothTransition, out int applied, out string? setErr))
+        if (!BrightnessController.TrySetBrightness(target, gotCur ? cur : null, config.EffectiveTransitionMode, out int applied, out string? setErr))
         {
             return (
                 I18n.T("Error: Failed to apply screen brightness.", "Hata: Parlaklık uygulanamadı."),

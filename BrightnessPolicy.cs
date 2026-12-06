@@ -1,5 +1,8 @@
 namespace AutoCamBrightness;
 
+public enum BrightnessTransitionMode { Instant, Fast, Natural, Subtle }
+internal readonly record struct BrightnessStep(int Level, int AtMs);
+
 internal sealed record BrightnessSnapshot(int Current, int[] Levels);
 
 internal interface IBrightnessBackend : IDisposable
@@ -52,10 +55,50 @@ internal static class BrightnessPolicy
         return result.ToArray();
     }
 
+    internal static int Duration(int from, int to, BrightnessTransitionMode mode)
+    {
+        int difference = Math.Abs(to - from);
+        if (difference == 0 || mode is BrightnessTransitionMode.Instant or BrightnessTransitionMode.Fast)
+            return 0;
+        // Dimming is deliberately slower. The time is a target, not a guarantee.
+        return mode == BrightnessTransitionMode.Subtle
+            ? Math.Clamp(difference * (to < from ? 1200 : 900), 15000, 30000)
+            : Math.Clamp(difference * (to < from ? 700 : 450), 5000, 20000);
+    }
+
+    internal static BrightnessStep[] Plan(int from, int target, int[] levels, BrightnessTransitionMode mode)
+    {
+        int final = NearestLevel(target, levels);
+        int duration = Duration(from, final, mode);
+        if (duration == 0) return Transition(from, final, levels, mode == BrightnessTransitionMode.Fast)
+            .Select((level, i) => new BrightnessStep(level, i * 100)).ToArray();
+
+        // Smoothstep sampling and quantization to actual supported hardware levels.
+        int count = (duration + 249) / 250;
+        var steps = new List<BrightnessStep>();
+        int previous = from;
+        for (int i = 1; i <= count; i++)
+        {
+            double t = (double)i / count;
+            double ease = t * t * (3 - 2 * t);
+            int level = NearestLevel((int)Math.Round(from + (final - from) * ease), levels);
+            if (level == previous) continue;
+            steps.Add(new(level, (int)Math.Round(t * duration)));
+            previous = level;
+        }
+        return steps.ToArray();
+    }
+
     // Keep the same backend for the entire transaction, including readback.
     // Never write via another API after an attempt may have changed the panel.
     internal static bool TryApply(IBrightnessBackend backend, int requested, bool smooth,
-        out int applied, out string? error, Action<int>? delay = null, Action? checkDeadline = null)
+        out int applied, out string? error, Action<int>? delay = null, Action? checkDeadline = null) =>
+        TryApply(backend, requested, smooth ? BrightnessTransitionMode.Fast : BrightnessTransitionMode.Instant,
+            out applied, out error, delay, checkDeadline);
+
+    internal static bool TryApply(IBrightnessBackend backend, int requested, BrightnessTransitionMode mode,
+        out int applied, out string? error, Action<int>? delay = null,
+        Action? checkDeadline = null, int? expectedInitial = null)
     {
         applied = -1;
         checkDeadline?.Invoke();
@@ -65,8 +108,16 @@ internal static class BrightnessPolicy
             return false;
         }
         var snapshot = initial!;
+        if (expectedInitial is int expected && snapshot.Current != expected)
+        {
+            error = "Brightness changed after measurement; adjustment cancelled.";
+            return false;
+        }
         int target = NearestLevel(requested, snapshot.Levels);
-        int[] steps = Transition(snapshot.Current, requested, snapshot.Levels, smooth);
+        var steps = Plan(snapshot.Current, requested, snapshot.Levels, mode);
+        bool gradual = mode is BrightnessTransitionMode.Natural or BrightnessTransitionMode.Subtle;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        int previous = snapshot.Current;
         delay ??= Thread.Sleep;
         if (steps.Length == 0)
         {
@@ -77,7 +128,19 @@ internal static class BrightnessPolicy
 
         for (int i = 0; i < steps.Length; i++)
         {
-            int step = steps[i];
+            int step = steps[i].Level;
+            checkDeadline?.Invoke();
+            if (gradual)
+            {
+                int wait = Math.Max(0, steps[i].AtMs - (int)clock.ElapsedMilliseconds);
+                if (wait > 0) delay(wait);
+                checkDeadline?.Invoke();
+                if (!backend.TryRead(out var before, out error) || !IsValid(before) || before!.Current != previous)
+                {
+                    error ??= "Brightness changed outside this transition; adjustment cancelled.";
+                    return false;
+                }
+            }
             checkDeadline?.Invoke();
             if (!backend.TryWrite(step, out error))
             {
@@ -103,6 +166,7 @@ internal static class BrightnessPolicy
                 error = $"Requested supported brightness {step}% could not be verified; transition stopped.";
                 return false;
             }
+            previous = step;
             if (i < steps.Length - 1) delay(100);
         }
 

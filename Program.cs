@@ -258,7 +258,7 @@ internal static class Program
         if (!BrightnessController.TrySetBrightness(
                 targetBrightness,
                 gotCurrent ? currentBrightness : null,
-                config.SmoothTransition,
+                config.EffectiveTransitionMode,
                 out int appliedBrightness, out string? setErr))
         {
             string errMsg = $"[ERR] SetBrightness failed ({triggerReason}): {setErr} | Target={targetBrightness}%";
